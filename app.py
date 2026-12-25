@@ -452,6 +452,7 @@ HTML_PAGE = """<!DOCTYPE html>
   .t-fall{background:#fee2e2;color:#b91c1c}.t-up{background:#dcfce7;color:#15803d}.t-mid{background:#f1f5f9;color:#475569}
   .t-warn{background:#fef3c7;color:#92400e}
   .pos{color:#15803d;font-weight:700}.neg{color:#dc2626;font-weight:700}
+  .sym-link{color:#0f172a;text-decoration:none;font-weight:800}.sym-link:hover{color:#0284c7;text-decoration:underline}
   .oi-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:10px;margin-bottom:12px}
   .stat-box{background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:12px;box-shadow:0 1px 2px rgba(0,0,0,.04)}
   .stat-lbl{font-size:11px;color:#64748b;font-weight:700;text-transform:uppercase}.stat-val{font-size:19px;font-weight:800;margin-top:4px}.stat-sub{font-size:11px;color:#64748b;margin-top:3px}
@@ -500,7 +501,7 @@ HTML_PAGE = """<!DOCTYPE html>
       <div style="font-size:11px;color:#64748b;margin-bottom:8px" id="metaInfo">Loading Institutional Quant Data (Auto-refreshes every 4 min)...</div>
       <div style="overflow-x:auto">
         <table>
-          <thead><tr><th>Stock (Dhan / Fyers)</th><th>Score</th><th>Signal</th><th>Futures Buildup</th><th>Fut OI %</th><th>Alpha vs Nifty</th><th>VWAP %</th><th>LTP / Day%</th></tr></thead>
+          <thead><tr><th>Stock (Chart)</th><th>Score</th><th>Signal</th><th>Futures Buildup</th><th>Fut OI %</th><th>Alpha vs Nifty</th><th>VWAP %</th><th>LTP / Day%</th></tr></thead>
           <tbody id="tblBody"><tr><td colspan="8" style="text-align:center;padding:20px;color:#64748b">Fyers Login korle Cash + Futures OI + VWAP + Alpha scan hobe...</td></tr></tbody>
         </table>
       </div>
@@ -616,12 +617,6 @@ function jumpSector(sec){
   renderScan();
 }
 
-function openChart(sym, platform){
-  if(navigator.clipboard) navigator.clipboard.writeText(sym).catch(()=>{});
-  const url = platform === 'dhan' ? 'https://tv.dhan.co/' : 'https://trade.fyers.in/';
-  window.open(url, '_blank');
-}
-
 function fmtNum(n){
   const abs = Math.abs(n), sign = n < 0 ? '-' : (n > 0 ? '+' : '');
   if(abs >= 1e7) return sign + (abs/1e7).toFixed(2) + ' Cr';
@@ -672,9 +667,7 @@ function renderScan(){
   tb.innerHTML = list.map(s => `
     <tr>
       <td>
-        <strong>${s.sym}</strong>
-        <button class="tag" style="border:none;cursor:pointer;background:#e0f2fe;color:#0369a1;margin-left:4px" onclick="openChart('${s.sym}','dhan')">Dhan</button>
-        <button class="tag" style="border:none;cursor:pointer;background:#ede9fe;color:#5b21b6;margin-left:2px" onclick="openChart('${s.sym}','fyers')">Fyers</button>
+        <a class="sym-link" href="https://in.tradingview.com/chart/?symbol=NSE%3A${encodeURIComponent(s.sym)}" target="_blank">${s.sym}</a>
         ${s.ol_oh ? `<span class="tag t-warn" style="margin-left:3px">${s.ol_oh}</span>` : ''}
         <div style="font-size:10px;color:#64748b">${s.sector} • &#8377;${s.cr}Cr</div>
       </td>
