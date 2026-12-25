@@ -28,8 +28,9 @@ SECTOR_MAP = {
     "BHARTIARTL":"TELECOM","IDEA":"TELECOM","INDUSTOWER":"TELECOM","HFCL":"TELECOM","TATACOMM":"TELECOM","ZOMATO":"CONSUMER","NAUKRI":"CONSUMER","NYKAA":"CONSUMER","INDHOTEL":"CONSUMER","PIIND":"CHEM","SRF":"CHEM","UPL":"CHEM","DEEPAKNTR":"CHEM","TATACHEM":"CHEM","PIDILITIND":"CHEM","ASIANPAINT":"CHEM","BERGEPAINT":"CHEM"
 }
 
-FNO_CACHE = {"symbols": [], "date": ""}
-OI_HISTORY = {}  # key: (date, idx, expiry, sc) -> list of snapshots
+MONTH_MAP = {"JAN":1,"FEB":2,"MAR":3,"APR":4,"MAY":5,"JUN":6,"JUL":7,"AUG":8,"SEP":9,"OCT":10,"NOV":11,"DEC":12}
+FNO_CACHE = {"symbols": [], "fut_map": {}, "date": ""}
+OI_HISTORY = {}
 
 def ist_now():
     return datetime.utcnow() + timedelta(hours=5, minutes=30)
@@ -61,38 +62,31 @@ def save_config(cfg):
     with open(CONFIG_FILE, "w") as f:
         json.dump(cfg, f, indent=2)
 
-def get_fno_symbols():
+def get_fno_data():
     today = ist_now().strftime("%Y-%m-%d")
     if FNO_CACHE["symbols"] and FNO_CACHE["date"] == today:
-        return FNO_CACHE["symbols"]
+        return FNO_CACHE["symbols"], FNO_CACHE["fut_map"]
     try:
         r = requests.get("https://public.fyers.in/sym_details/NSE_FO.csv", headers={"User-Agent": UA}, timeout=15)
-        found = set(re.findall(r"NSE:([A-Z0-9&-]+?)\d{2}[A-Z]{3}FUT", r.text))
+        matches = re.findall(r"(NSE:([A-Z0-9&-]+?)(\d{2})([A-Z]{3})FUT)", r.text)
         exclude = {"NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "NIFTYNXT50"}
-        syms = sorted([s for s in found if s not in exclude])
+        best_fut = {}
+        for full_sym, base, yy, mmm in matches:
+            if base in exclude or mmm not in MONTH_MAP:
+                continue
+            ym = int(yy) * 100 + MONTH_MAP[mmm]
+            if base not in best_fut or ym < best_fut[base][0]:
+                best_fut[base] = (ym, full_sym)
+        syms = sorted(list(best_fut.keys()))
+        fut_map = {k: v[1] for k, v in best_fut.items()}
         if len(syms) > 50:
             FNO_CACHE["symbols"] = syms
+            FNO_CACHE["fut_map"] = fut_map
             FNO_CACHE["date"] = today
-            return syms
+            return syms, fut_map
     except Exception:
         pass
-    return sorted(list(SECTOR_MAP.keys()))
-
-def calc_flow_score(v):
-    lp = float(v.get("lp", 0) or 0)
-    op = float(v.get("open_price", lp) or lp)
-    hi = float(v.get("high_price", lp) or lp)
-    lo = float(v.get("low_price", lp) or lp)
-    chp = float(v.get("chp", 0) or 0)
-    if lp <= 0:
-        return 50
-    rng = max(hi - lo, 0.01)
-    pos_in_range = (lp - lo) / rng
-    open_move = (lp - op) / max(op, 1) * 100
-    open_score = max(0.0, min(1.0, (open_move + 2.5) / 5.0))
-    chp_score = max(0.0, min(1.0, (chp + 3.5) / 7.0))
-    score = (pos_in_range * 55) + (open_score * 35) + (chp_score * 10)
-    return int(round(max(1, min(99, score))))
+    return sorted(list(SECTOR_MAP.keys())), {}
 
 @app.route("/")
 def home():
@@ -140,8 +134,50 @@ def api_scan():
     today = ist_now().strftime("%Y-%m-%d")
     if not (cfg.get("access_token") and cfg.get("token_date") == today):
         return jsonify({"error": "NOT_CONNECTED", "stocks": [], "sectors": []})
-    syms = get_fno_symbols()
+    syms, fut_map = get_fno_data()
     headers = {"Authorization": f"{cfg['app_id']}:{cfg['access_token']}", "User-Agent": UA, "Accept": "application/json"}
+
+    # 1. Fetch Nifty 50 for Cross-Sectional Alpha
+    nifty_chp = 0.0
+    try:
+        nr = requests.get("https://api-t1.fyers.in/data/quotes", params={"symbols": "NSE:NIFTY50-INDEX"}, headers=headers, timeout=8).json()
+        if nr.get("s") == "ok" and nr.get("d"):
+            nifty_chp = float(nr["d"][0].get("v", {}).get("chp", 0) or 0)
+    except Exception:
+        pass
+
+    # 2. Fetch Futures Quotes (OI, OI Change, Futures LTP)
+    fut_stats = {}
+    fut_syms = [fut_map[s] for s in syms if s in fut_map]
+    rev_fut = {v: k for k, v in fut_map.items()}
+    for i in range(0, len(fut_syms), 50):
+        batch = fut_syms[i:i+50]
+        try:
+            resp = requests.get("https://api-t1.fyers.in/data/quotes", params={"symbols": ",".join(batch)}, headers=headers, timeout=12)
+            if resp.status_code != 200:
+                continue
+            r = resp.json()
+            if r.get("s") == "ok" and r.get("d"):
+                for item in r["d"]:
+                    v = item.get("v", {})
+                    base = rev_fut.get(item.get("n", ""), "")
+                    if not base:
+                        continue
+                    oi = float(v.get("oi", 0) or 0)
+                    pdoi = float(v.get("pdoi", 0) or v.get("prev_oi", 0) or 0)
+                    oich = float(v.get("oich", 0) or 0)
+                    if pdoi > 0:
+                        oi_pct = round(((oi - pdoi) / pdoi) * 100, 2)
+                    elif oi > 0 and oich != 0:
+                        oi_pct = round((oich / max(oi - oich, 1)) * 100, 2)
+                    else:
+                        oi_pct = 0.0
+                    fut_lp = float(v.get("lp", 0) or 0)
+                    fut_stats[base] = {"oi": int(oi), "oi_pct": oi_pct, "fut_lp": fut_lp}
+        except Exception:
+            continue
+
+    # 3. Fetch Cash Quotes (Price, Range, ATP/VWAP, Volume)
     stocks = []
     last_err = ""
     for i in range(0, len(syms), 50):
@@ -156,28 +192,74 @@ def api_scan():
                 for item in r["d"]:
                     v = item.get("v", {})
                     name = item.get("n", "").replace("NSE:", "").replace("-EQ", "")
-                    if not name or not v.get("lp"):
+                    lp = float(v.get("lp", 0) or 0)
+                    if not name or lp <= 0:
                         continue
-                    score = calc_flow_score(v)
-                    lp = float(v.get("lp", 0))
                     op = float(v.get("open_price", lp) or lp)
                     hi = float(v.get("high_price", lp) or lp)
                     lo = float(v.get("low_price", lp) or lp)
+                    atp = float(v.get("atp", lp) or lp)
                     chp = round(float(v.get("chp", 0) or 0), 2)
                     vol = int(v.get("volume", 0) or 0)
                     turnover_cr = round((lp * vol) / 1e7, 1)
                     open_chg = round(((lp - op) / max(op, 1)) * 100, 2)
+                    alpha = round(chp - nifty_chp, 2)
+                    atp_diff = round(((lp - atp) / max(atp, 1)) * 100, 2)
+
+                    # Opening Structure
                     ol_oh = ""
                     if op > 0 and abs(op - lo) / op <= 0.0012 and lp > op:
                         ol_oh = "O=L"
                     elif op > 0 and abs(op - hi) / op <= 0.0012 and lp < op:
                         ol_oh = "O=H"
-                    tag = "ONE-WAY FALL" if score <= 20 else ("ONE-WAY UP" if score >= 80 else ("WEAK" if score <= 38 else ("STRONG" if score >= 62 else "NEUTRAL")))
+
+                    # Futures OI & Buildup
+                    fs = fut_stats.get(name, {"oi": 0, "oi_pct": 0.0, "fut_lp": 0.0})
+                    oi_pct = fs["oi_pct"]
+                    if chp >= 0.25 and oi_pct >= 0.5:
+                        buildup = "LONG BUILDUP"
+                    elif chp <= -0.25 and oi_pct >= 0.5:
+                        buildup = "SHORT BUILDUP"
+                    elif chp >= 0.25 and oi_pct <= -0.5:
+                        buildup = "SHORT COVERING"
+                    elif chp <= -0.25 and oi_pct <= -0.5:
+                        buildup = "LONG UNWINDING"
+                    else:
+                        buildup = "NEUTRAL"
+
+                    # Pillar 1 (35%): Range Position + ATP/VWAP Control + O=L/O=H
+                    rng = max(hi - lo, 0.01)
+                    pos_range = (lp - lo) / rng
+                    atp_norm = max(0.0, min(1.0, (atp_diff + 1.0) / 2.0))
+                    p1 = (pos_range * 22.0) + (atp_norm * 13.0)
+                    if ol_oh == "O=L": p1 = min(35.0, p1 + 3.0)
+                    elif ol_oh == "O=H": p1 = max(0.0, p1 - 3.0)
+
+                    # Pillar 2 (30%): Institutional Futures OI Buildup
+                    if buildup == "LONG BUILDUP":
+                        p2 = 18.0 + min(12.0, max(0.0, oi_pct * 1.5))
+                    elif buildup == "SHORT BUILDUP":
+                        p2 = 12.0 - min(12.0, max(0.0, oi_pct * 1.5))
+                    elif buildup == "SHORT COVERING":
+                        p2 = 17.0
+                    elif buildup == "LONG UNWINDING":
+                        p2 = 13.0
+                    else:
+                        p2 = 15.0
+
+                    # Pillar 3 (20%): Cross-Sectional Alpha + Open Momentum
+                    alpha_norm = max(0.0, min(1.0, (alpha + 3.0) / 6.0))
+                    open_norm = max(0.0, min(1.0, (open_chg + 2.5) / 5.0))
+                    p3 = (alpha_norm * 10.0) + (open_norm * 10.0)
+
+                    base_score = p1 + p2 + p3
+
                     stocks.append({
                         "sym": name, "sector": SECTOR_MAP.get(name, "OTHER"),
                         "ltp": round(lp, 2), "chp": chp, "open_chg": open_chg,
-                        "open": round(op, 2), "high": round(hi, 2), "low": round(lo, 2),
-                        "vol": vol, "cr": turnover_cr, "score": score, "tag": tag, "ol_oh": ol_oh
+                        "alpha": alpha, "atp_diff": atp_diff, "oi_pct": oi_pct,
+                        "buildup": buildup, "cr": turnover_cr, "ol_oh": ol_oh,
+                        "base_score": base_score
                     })
             else:
                 last_err = str(r.get("message", r))[:100]
@@ -185,12 +267,45 @@ def api_scan():
             last_err = str(e)[:100]
             continue
 
+    # Pass 2: Sector Alignment (15% weight) + Final Quant Score & Early/Extended Tag
+    sec_raw = {}
+    for s in stocks:
+        if s["sector"] != "OTHER":
+            sec_raw.setdefault(s["sector"], []).append(s["base_score"] / 85.0)
+    sec_avg_norm = {k: sum(v)/len(v) for k, v in sec_raw.items()}
+
+    for s in stocks:
+        p4 = sec_avg_norm.get(s["sector"], 0.5) * 15.0
+        score = int(round(max(1, min(99, s["base_score"] + p4))))
+        s["score"] = score
+        abs_move = abs(s["chp"])
+        if score >= 75:
+            if abs_move >= 3.8:
+                s["tag"] = "EXTENDED UP"
+            elif s["buildup"] == "SHORT COVERING":
+                s["tag"] = "COVERING UP"
+            else:
+                s["tag"] = "EARLY UP"
+        elif score <= 25:
+            if abs_move >= 3.8:
+                s["tag"] = "EXTENDED FALL"
+            elif s["buildup"] == "LONG UNWINDING":
+                s["tag"] = "UNWIND FALL"
+            else:
+                s["tag"] = "EARLY FALL"
+        elif score >= 62:
+            s["tag"] = "STRONG"
+        elif score <= 38:
+            s["tag"] = "WEAK"
+        else:
+            s["tag"] = "NEUTRAL"
+        del s["base_score"]
+
+    # Build Sector Matrix
     sec_map = {}
     for s in stocks:
-        sec = s["sector"]
-        if sec == "OTHER": continue
-        sec_map.setdefault(sec, []).append(s)
-
+        if s["sector"] == "OTHER": continue
+        sec_map.setdefault(s["sector"], []).append(s)
     sectors = []
     for k, arr in sec_map.items():
         adv = sum(1 for x in arr if x["chp"] > 0)
@@ -205,7 +320,11 @@ def api_scan():
             "top_dn": f"{arr_sorted[-1]['sym']} ({arr_sorted[-1]['score']})"
         })
     sectors.sort(key=lambda x: x["avg"], reverse=True)
-    return jsonify({"time": ist_now().strftime("%H:%M:%S"), "count": len(stocks), "stocks": stocks, "sectors": sectors, "debug_err": last_err})
+    return jsonify({
+        "time": ist_now().strftime("%H:%M:%S"),
+        "nifty_chp": round(nifty_chp, 2),
+        "count": len(stocks), "stocks": stocks, "sectors": sectors, "debug_err": last_err
+    })
 
 @app.route("/api/oi")
 def api_oi():
@@ -216,7 +335,7 @@ def api_oi():
         return jsonify({"error": "NOT_CONNECTED"})
     idx = request.args.get("index", "NIFTY").upper()
     expiry = request.args.get("expiry", "").strip()
-    sc = int(request.args.get("strikes", "5"))  # 5 => 11 strikes (5 above + ATM + 5 below)
+    sc = int(request.args.get("strikes", "5"))
     interval = int(request.args.get("interval", "5"))
     symbol = INDEX_MAP.get(idx, "NSE:NIFTY50-INDEX")
     headers = {"Authorization": f"{cfg['app_id']}:{cfg['access_token']}", "User-Agent": UA, "Accept": "application/json"}
@@ -264,24 +383,17 @@ def api_oi():
         max_pe = max(rows, key=lambda x: x["pe_oi"])["strike"] if rows else 0
         atm = min(rows, key=lambda x: abs(x["strike"] - spot))["strike"] if (rows and spot > 0) else 0
 
-        # Record time-series snapshot per minute bucket
         hkey = (today, idx, str(sel_exp), sc)
         hist = OI_HISTORY.setdefault(hkey, [])
         minute_num = now.hour * 60 + now.minute
         time_lbl = now.strftime("%I:%M %p").lstrip("0").lower()
-        snap = {
-            "m": minute_num, "time": time_lbl, "spot": round(spot, 2),
-            "ce_chg": tot_ce_chg, "pe_chg": tot_pe_chg,
-            "diff": put_minus_call, "pcr": pcr
-        }
+        snap = {"m": minute_num, "time": time_lbl, "spot": round(spot, 2), "ce_chg": tot_ce_chg, "pe_chg": tot_pe_chg, "diff": put_minus_call, "pcr": pcr}
         if not hist or hist[-1]["m"] != minute_num:
             hist.append(snap)
-            if len(hist) > 400:
-                hist.pop(0)
+            if len(hist) > 400: hist.pop(0)
         else:
             hist[-1] = snap
 
-        # Build interval-filtered Trending OI rows (newest first)
         filtered = []
         for s in hist:
             if not filtered or (s["m"] - filtered[-1]["m"]) >= interval:
@@ -292,29 +404,16 @@ def api_oi():
         trending = []
         for i, s in enumerate(filtered):
             since_last = (s["diff"] - filtered[i-1]["diff"]) if i > 0 else 0
-            if since_last <= -100000:
-                reading = "Calls adding faster"
-            elif since_last >= 100000:
-                reading = "Puts adding faster"
-            else:
-                reading = "Mixed"
-            trending.append({
-                "time": s["time"], "spot": s["spot"],
-                "ce_chg": s["ce_chg"], "pe_chg": s["pe_chg"],
-                "diff": s["diff"], "since_last": since_last,
-                "pcr": s["pcr"], "reading": reading
-            })
+            reading = "Calls adding faster" if since_last <= -100000 else ("Puts adding faster" if since_last >= 100000 else "Mixed")
+            trending.append({"time": s["time"], "spot": s["spot"], "ce_chg": s["ce_chg"], "pe_chg": s["pe_chg"], "diff": s["diff"], "since_last": since_last, "pcr": s["pcr"], "reading": reading})
         trending.reverse()
 
         summary_reading = "Puts adding faster" if put_minus_call > 500000 else ("Calls adding faster" if put_minus_call < -500000 else "Mixed / Balanced")
         return jsonify({
-            "time": now.strftime("%H:%M:%S"),
-            "index": idx, "spot": round(spot, 2), "spot_chp": spot_chp, "atm": atm,
+            "time": now.strftime("%H:%M:%S"), "index": idx, "spot": round(spot, 2), "spot_chp": spot_chp, "atm": atm,
             "strike_total": len(rows), "expiries": expiries, "selected_expiry": sel_exp,
-            "tot_ce_oi": tot_ce_oi, "tot_pe_oi": tot_pe_oi,
-            "tot_ce_chg": tot_ce_chg, "tot_pe_chg": tot_pe_chg,
-            "diff": put_minus_call, "pcr": pcr, "chg_pcr": chg_pcr,
-            "max_ce": max_ce, "max_pe": max_pe,
+            "tot_ce_oi": tot_ce_oi, "tot_pe_oi": tot_pe_oi, "tot_ce_chg": tot_ce_chg, "tot_pe_chg": tot_pe_chg,
+            "diff": put_minus_call, "pcr": pcr, "chg_pcr": chg_pcr, "max_ce": max_ce, "max_pe": max_pe,
             "reading": summary_reading, "trending": trending, "rows": rows
         })
     except Exception as e:
@@ -324,7 +423,7 @@ HTML_PAGE = """<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>QuantFlow Pro — Live F&O & Trending OI</title>
+<title>QuantFlow v3.0 — Institutional F&O & Trending OI</title>
 <style>
   *{box-sizing:border-box;font-family:system-ui,-apple-system,sans-serif}
   body{margin:0;background:#f4f6f9;color:#111827}
@@ -335,7 +434,7 @@ HTML_PAGE = """<!DOCTYPE html>
   nav{background:#fff;border-bottom:1px solid #e2e8f0;display:flex;justify-content:center;gap:6px;padding:8px 10px;position:sticky;top:44px;z-index:15}
   .tab-btn{border:none;background:#f1f5f9;color:#334155;padding:8px 14px;border-radius:8px;font-weight:700;font-size:13px;cursor:pointer}
   .tab-btn.active{background:#0284c7;color:#fff}
-  .wrap{max-width:1120px;margin:0 auto;padding:12px}
+  .wrap{max-width:1160px;margin:0 auto;padding:12px}
   .card{background:#fff;border-radius:12px;padding:14px;box-shadow:0 1px 4px rgba(0,0,0,.07);margin-bottom:12px}
   .view{display:none}.view.active{display:block}
   .controls{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:10px}
@@ -343,17 +442,16 @@ HTML_PAGE = """<!DOCTYPE html>
   .btn.active{background:#0f172a;color:#fff}
   .btn.fall.active{background:#dc2626;color:#fff}.btn.up.active{background:#16a34a;color:#fff}
   input[type=text],input[type=password],select{padding:7px 10px;border:1px solid #cbd5e1;border-radius:8px;font-size:13px;background:#fff}
-  table{width:100%;border-collapse:collapse;font-size:12.5px}
+  table{width:100%;border-collapse:collapse;font-size:12px}
   th{text-align:left;padding:8px 7px;background:#f8fafc;color:#475569;font-size:11px;text-transform:uppercase;border-bottom:1px solid #e2e8f0;white-space:nowrap}
   td{padding:8px 7px;border-bottom:1px solid #f1f5f9;white-space:nowrap}
   tr:hover{background:#f8fafc}
-  .score-box{display:inline-block;min-width:34px;text-align:center;padding:3px 6px;border-radius:6px;font-weight:800;color:#fff}
+  .score-box{display:inline-block;min-width:32px;text-align:center;padding:3px 6px;border-radius:6px;font-weight:800;color:#fff}
   .s-fall{background:#dc2626}.s-weak{background:#f97316}.s-mid{background:#64748b}.s-strong{background:#22c55e}.s-up{background:#15803d}
   .tag{font-size:10px;font-weight:800;padding:3px 7px;border-radius:99px;display:inline-block}
   .t-fall{background:#fee2e2;color:#b91c1c}.t-up{background:#dcfce7;color:#15803d}.t-mid{background:#f1f5f9;color:#475569}
-  .t-ol{background:#fef3c7;color:#92400e;margin-left:4px}
+  .t-warn{background:#fef3c7;color:#92400e}
   .pos{color:#15803d;font-weight:700}.neg{color:#dc2626;font-weight:700}
-  .sym-link{color:#0f172a;text-decoration:none;font-weight:800}.sym-link:hover{color:#0284c7;text-decoration:underline}
   .oi-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:10px;margin-bottom:12px}
   .stat-box{background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:12px;box-shadow:0 1px 2px rgba(0,0,0,.04)}
   .stat-lbl{font-size:11px;color:#64748b;font-weight:700;text-transform:uppercase}.stat-val{font-size:19px;font-weight:800;margin-top:4px}.stat-sub{font-size:11px;color:#64748b;margin-top:3px}
@@ -364,7 +462,7 @@ HTML_PAGE = """<!DOCTYPE html>
 </head>
 <body>
 <header>
-  <div class="brand">Quant<span>Flow</span> Pro</div>
+  <div class="brand">Quant<span>Flow</span> v3.0</div>
   <div style="display:flex;gap:8px;align-items:center">
     <span id="statusBadge" class="badge {{ 'ok' if connected else 'off' }}">{{ 'FYERS LIVE' if connected else 'NOT CONNECTED' }}</span>
     <button class="btn" style="padding:5px 9px" onclick="document.getElementById('loginBox').style.display='block'">Fyers Login</button>
@@ -372,7 +470,7 @@ HTML_PAGE = """<!DOCTYPE html>
 </header>
 
 <nav>
-  <button class="tab-btn active" onclick="switchTab('scan',this)">🔥 Flow Scanner</button>
+  <button class="tab-btn active" onclick="switchTab('scan',this)">🔥 Institutional Flow</button>
   <button class="tab-btn" onclick="switchTab('oi',this)">📊 Index OI Live</button>
   <button class="tab-btn" onclick="switchTab('sector',this)">🧭 Sector Matrix</button>
 </nav>
@@ -387,22 +485,23 @@ HTML_PAGE = """<!DOCTYPE html>
     </form>
   </div>
 
-  <!-- TAB 1: FLOW SCANNER -->
+  <!-- TAB 1: INSTITUTIONAL FLOW SCANNER -->
   <div id="view-scan" class="view active">
     <div class="card">
       <div class="controls">
         <button class="btn fall active" onclick="setFilter('FALL',this)">One-Way Fall (&le;25)</button>
         <button class="btn up" onclick="setFilter('UP',this)">One-Way Up (&ge;75)</button>
-        <button class="btn" onclick="setFilter('OLOH',this)">O=L / O=H Only</button>
+        <button class="btn" onclick="setFilter('EARLY',this)">Early Institutional Only</button>
         <button class="btn" onclick="setFilter('ALL',this)">All F&O</button>
         <select id="secFilter" onchange="renderScan()"><option value="ALL">All Sectors</option></select>
-        <input type="text" id="searchBox" placeholder="Search stock..." oninput="renderScan()" style="margin-left:auto;width:140px">
+        <button class="btn" style="background:#0284c7;color:#fff" onclick="fetchScan()">&#8635; Refresh Now</button>
+        <input type="text" id="searchBox" placeholder="Search stock..." oninput="renderScan()" style="margin-left:auto;width:135px">
       </div>
-      <div style="font-size:11px;color:#64748b;margin-bottom:8px" id="metaInfo">Waiting for live data... (Click any stock name to open TradingView chart)</div>
+      <div style="font-size:11px;color:#64748b;margin-bottom:8px" id="metaInfo">Loading Institutional Quant Data (Auto-refreshes every 4 min)...</div>
       <div style="overflow-x:auto">
         <table>
-          <thead><tr><th>Stock (Chart)</th><th>Score</th><th>Signal</th><th>LTP</th><th>Open %</th><th>Day %</th><th>Turnover</th></tr></thead>
-          <tbody id="tblBody"><tr><td colspan="7" style="text-align:center;padding:20px;color:#64748b">Fyers Login korle live 218 F&O stock dekhabe...</td></tr></tbody>
+          <thead><tr><th>Stock (Dhan / Fyers)</th><th>Score</th><th>Signal</th><th>Futures Buildup</th><th>Fut OI %</th><th>Alpha vs Nifty</th><th>VWAP %</th><th>LTP / Day%</th></tr></thead>
+          <tbody id="tblBody"><tr><td colspan="8" style="text-align:center;padding:20px;color:#64748b">Fyers Login korle Cash + Futures OI + VWAP + Alpha scan hobe...</td></tr></tbody>
         </table>
       </div>
     </div>
@@ -436,30 +535,15 @@ HTML_PAGE = """<!DOCTYPE html>
         </div>
       </div>
       <div style="font-size:11px;color:#64748b;margin-bottom:8px" id="oiMeta">Loading live Option Chain...</div>
-
-      <!-- SUB-VIEW A: TRENDING OI -->
       <div id="oi-sub-trend" style="overflow-x:auto">
         <table>
-          <thead>
-            <tr>
-              <th>Time</th><th id="thSpot">NIFTY</th><th>Call OI added</th><th>Put OI added</th>
-              <th>Put - Call</th><th>Since last</th><th>PCR</th><th>Reading</th>
-            </tr>
-          </thead>
+          <thead><tr><th>Time</th><th id="thSpot">NIFTY</th><th>Call OI added</th><th>Put OI added</th><th>Put - Call</th><th>Since last</th><th>PCR</th><th>Reading</th></tr></thead>
           <tbody id="trendBody"><tr><td colspan="8" style="text-align:center;padding:20px;color:#64748b">Live market-e prottek 3/5/15 min-e ekhane row add hobe...</td></tr></tbody>
         </table>
       </div>
-
-      <!-- SUB-VIEW B: STRIKE-WISE OI -->
       <div id="oi-sub-chain" style="overflow-x:auto;display:none">
         <table>
-          <thead>
-            <tr>
-              <th>CE LTP</th><th>CE OI</th><th>CE Chg OI</th>
-              <th style="text-align:center">STRIKE</th>
-              <th>PE Chg OI</th><th>PE OI</th><th>PE LTP</th>
-            </tr>
-          </thead>
+          <thead><tr><th>CE LTP</th><th>CE OI</th><th>CE Chg OI</th><th style="text-align:center">STRIKE</th><th>PE Chg OI</th><th>PE OI</th><th>PE LTP</th></tr></thead>
           <tbody id="oiBody"></tbody>
         </table>
       </div>
@@ -493,7 +577,7 @@ function switchTab(tab, btn){
   document.querySelectorAll('.view').forEach(v=>v.classList.remove('active'));
   document.getElementById('view-'+tab).classList.add('active');
   if(tab === 'oi') fetchOI(false);
-  else fetchScan();
+  else if(!ALL_STOCKS.length) fetchScan();
 }
 
 function setFilter(f, btn){
@@ -532,6 +616,12 @@ function jumpSector(sec){
   renderScan();
 }
 
+function openChart(sym, platform){
+  if(navigator.clipboard) navigator.clipboard.writeText(sym).catch(()=>{});
+  const url = platform === 'dhan' ? 'https://tv.dhan.co/' : 'https://trade.fyers.in/';
+  window.open(url, '_blank');
+}
+
 function fmtNum(n){
   const abs = Math.abs(n), sign = n < 0 ? '-' : (n > 0 ? '+' : '');
   if(abs >= 1e7) return sign + (abs/1e7).toFixed(2) + ' Cr';
@@ -547,8 +637,19 @@ function fmtPlain(n){
   return n.toString();
 }
 
-function scoreClass(s){ return s<=20?'s-fall':s<=38?'s-weak':s>=80?'s-up':s>=62?'s-strong':'s-mid'; }
-function tagClass(t){ return t==='ONE-WAY FALL'?'t-fall':t==='ONE-WAY UP'?'t-up':'t-mid'; }
+function scoreClass(s){ return s<=25?'s-fall':s<=38?'s-weak':s>=75?'s-up':s>=62?'s-strong':'s-mid'; }
+function tagClass(t){
+  if(t.includes('EXTENDED')) return 't-warn';
+  if(t.includes('FALL')) return 't-fall';
+  if(t.includes('UP')) return 't-up';
+  return 't-mid';
+}
+function buildupClass(b){
+  if(b==='LONG BUILDUP') return 't-up';
+  if(b==='SHORT BUILDUP') return 't-fall';
+  if(b==='SHORT COVERING'||b==='LONG UNWINDING') return 't-warn';
+  return 't-mid';
+}
 function readClass(r){ return r.includes('Calls')?'t-fall':(r.includes('Puts')?'t-up':'t-mid'); }
 
 function renderScan(){
@@ -559,28 +660,31 @@ function renderScan(){
     if(q && !s.sym.includes(q)) return false;
     if(FILTER === 'FALL') return s.score <= 25;
     if(FILTER === 'UP') return s.score >= 75;
-    if(FILTER === 'OLOH') return s.ol_oh !== '';
+    if(FILTER === 'EARLY') return s.tag === 'EARLY UP' || s.tag === 'EARLY FALL';
     return true;
   });
-  list.sort((a,b) => FILTER === 'UP' ? b.score - a.score : (FILTER === 'FALL' ? a.score - b.score : b.cr - a.cr));
+  list.sort((a,b) => FILTER === 'UP' ? b.score - a.score : (FILTER === 'FALL' ? a.score - b.score : Math.abs(b.score-50) - Math.abs(a.score-50)));
   const tb = document.getElementById('tblBody');
   if(!list.length){
-    tb.innerHTML = `<tr><td colspan="7" style="text-align:center;padding:20px;color:#64748b">${LAST_ERR ? 'API Info: '+LAST_ERR : 'No stocks match this filter right now.'}</td></tr>`;
+    tb.innerHTML = `<tr><td colspan="8" style="text-align:center;padding:20px;color:#64748b">${LAST_ERR ? 'API Info: '+LAST_ERR : 'No stocks match this filter right now.'}</td></tr>`;
     return;
   }
   tb.innerHTML = list.map(s => `
     <tr>
       <td>
-        <a class="sym-link" href="https://in.tradingview.com/chart/?symbol=NSE:${s.sym}" target="_blank">${s.sym}</a>
-        ${s.ol_oh ? `<span class="tag t-ol">${s.ol_oh}</span>` : ''}
-        <div style="font-size:10px;color:#64748b">${s.sector}</div>
+        <strong>${s.sym}</strong>
+        <button class="tag" style="border:none;cursor:pointer;background:#e0f2fe;color:#0369a1;margin-left:4px" onclick="openChart('${s.sym}','dhan')">Dhan</button>
+        <button class="tag" style="border:none;cursor:pointer;background:#ede9fe;color:#5b21b6;margin-left:2px" onclick="openChart('${s.sym}','fyers')">Fyers</button>
+        ${s.ol_oh ? `<span class="tag t-warn" style="margin-left:3px">${s.ol_oh}</span>` : ''}
+        <div style="font-size:10px;color:#64748b">${s.sector} • &#8377;${s.cr}Cr</div>
       </td>
       <td><span class="score-box ${scoreClass(s.score)}">${s.score}</span></td>
       <td><span class="tag ${tagClass(s.tag)}">${s.tag}</span></td>
-      <td><strong>&#8377;${s.ltp}</strong></td>
-      <td class="${s.open_chg>=0?'pos':'neg'}">${s.open_chg>0?'+':''}${s.open_chg}%</td>
-      <td class="${s.chp>=0?'pos':'neg'}">${s.chp>0?'+':''}${s.chp}%</td>
-      <td style="font-weight:700;color:#334155">&#8377;${s.cr} Cr</td>
+      <td><span class="tag ${buildupClass(s.buildup)}">${s.buildup}</span></td>
+      <td class="${s.oi_pct>=0?'pos':'neg'}">${s.oi_pct>0?'+':''}${s.oi_pct}%</td>
+      <td class="${s.alpha>=0?'pos':'neg'}">${s.alpha>0?'+':''}${s.alpha}%</td>
+      <td class="${s.atp_diff>=0?'pos':'neg'}">${s.atp_diff>0?'+':''}${s.atp_diff}%</td>
+      <td><strong>&#8377;${s.ltp}</strong> <span class="${s.chp>=0?'pos':'neg'}" style="font-size:11px">(${s.chp>0?'+':''}${s.chp}%)</span></td>
     </tr>`).join('');
 }
 
@@ -599,6 +703,7 @@ function renderSectors(){
 }
 
 async function fetchScan(){
+  document.getElementById('metaInfo').innerText = 'Scanning 218 Cash + Futures OI + VWAP + Nifty Alpha...';
   try{
     const r = await fetch('/api/scan');
     const d = await r.json();
@@ -606,7 +711,7 @@ async function fetchScan(){
     ALL_STOCKS = d.stocks || [];
     ALL_SECTORS = d.sectors || [];
     LAST_ERR = d.debug_err || '';
-    document.getElementById('metaInfo').innerText = `${d.count} F&O Stocks • Updated ${d.time} IST (Click stock name for TradingView chart)`;
+    document.getElementById('metaInfo').innerText = `${d.count} F&O Stocks • Nifty ${d.nifty_chp>0?'+':''}${d.nifty_chp}% • Updated ${d.time} IST (Auto-refresh: 4 min)`;
     const sel = document.getElementById('secFilter');
     if(sel.options.length <= 1 && ALL_SECTORS.length){
       ALL_SECTORS.forEach(s => { const o = document.createElement('option'); o.value = s.name; o.text = s.name; sel.add(o); });
@@ -623,10 +728,7 @@ async function fetchOI(userChanged){
   try{
     const r = await fetch(`/api/oi?index=${CUR_IDX}&expiry=${encodeURIComponent(expVal)}&strikes=${sc}&interval=${INT_MIN}`);
     const d = await r.json();
-    if(d.error){
-      document.getElementById('oiMeta').innerText = `Status: ${d.error}`;
-      return;
-    }
+    if(d.error){ document.getElementById('oiMeta').innerText = `Status: ${d.error}`; return; }
     if(!userChanged && d.expiries && d.expiries.length && expSel.options.length <= 1){
       expSel.innerHTML = d.expiries.map(e => `<option value="${e.expiry}" ${e.expiry==d.selected_expiry?'selected':''}>Exp: ${e.date}</option>`).join('');
     }
@@ -640,14 +742,11 @@ async function fetchOI(userChanged){
     `;
     document.getElementById('trendBody').innerHTML = (d.trending||[]).map(t => `
       <tr>
-        <td style="font-weight:700">${t.time}</td>
-        <td>${t.spot}</td>
-        <td class="neg">${fmtNum(t.ce_chg)}</td>
-        <td class="pos">${fmtNum(t.pe_chg)}</td>
+        <td style="font-weight:700">${t.time}</td><td>${t.spot}</td>
+        <td class="neg">${fmtNum(t.ce_chg)}</td><td class="pos">${fmtNum(t.pe_chg)}</td>
         <td class="${t.diff>=0?'pos':'neg'}">${fmtNum(t.diff)}</td>
         <td class="${t.since_last>=0?'pos':'neg'}">${fmtNum(t.since_last)}</td>
-        <td style="font-weight:700">${t.pcr}</td>
-        <td><span class="tag ${readClass(t.reading)}">${t.reading}</span></td>
+        <td style="font-weight:700">${t.pcr}</td><td><span class="tag ${readClass(t.reading)}">${t.reading}</span></td>
       </tr>`).join('');
 
     const maxChg = Math.max(1, ...d.rows.map(x => Math.max(Math.abs(x.ce_chg), Math.abs(x.pe_chg))));
@@ -656,20 +755,19 @@ async function fetchOI(userChanged){
       const peW = Math.min(100, Math.round((Math.abs(row.pe_chg)/maxChg)*100));
       return `
       <tr class="${row.strike===d.atm?'atm-row':''}">
-        <td>${row.ce_ltp}</td>
-        <td style="color:#475569">${fmtPlain(row.ce_oi)}</td>
+        <td>${row.ce_ltp}</td><td style="color:#475569">${fmtPlain(row.ce_oi)}</td>
         <td><span class="${row.ce_chg>=0?'neg':'pos'}">${fmtNum(row.ce_chg)}</span><div class="bar-wrap"><div class="bar-ce" style="width:${ceW}%"></div></div></td>
         <td style="text-align:center;font-weight:800;background:#f8fafc">${row.strike}</td>
         <td><span class="${row.pe_chg>=0?'pos':'neg'}">${fmtNum(row.pe_chg)}</span><div class="bar-wrap"><div class="bar-pe" style="width:${peW}%"></div></div></td>
-        <td style="color:#475569">${fmtPlain(row.pe_oi)}</td>
-        <td>${row.pe_ltp}</td>
+        <td style="color:#475569">${fmtPlain(row.pe_oi)}</td><td>${row.pe_ltp}</td>
       </tr>`;
     }).join('');
   }catch(e){}
 }
 
 fetchScan();
-setInterval(() => { if(ACTIVE_TAB === 'oi') fetchOI(false); else fetchScan(); }, 5000);
+setInterval(() => { if(ACTIVE_TAB === 'scan' || ACTIVE_TAB === 'sector') fetchScan(); }, 240000);
+setInterval(() => { if(ACTIVE_TAB === 'oi') fetchOI(false); }, 60000);
 </script>
 </body>
 </html>"""
