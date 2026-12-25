@@ -1,10 +1,11 @@
 import os, json, re, hashlib
-from datetime import datetime
+from datetime import datetime, timedelta
 from flask import Flask, request, redirect, jsonify, render_template_string
 import requests
 
 app = Flask(__name__)
 CONFIG_FILE = "fyers_config.json"
+UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 
 SECTOR_MAP = {
     "HDFCBANK":"BANK","ICICIBANK":"BANK","SBIN":"BANK","KOTAKBANK":"BANK","AXISBANK":"BANK","INDUSINDBK":"BANK","BANKBARODA":"BANK","PNB":"BANK","CANBK":"BANK","AUBANK":"BANK","FEDERALBNK":"BANK","IDFCFIRSTB":"BANK","BANDHANBNK":"BANK",
@@ -19,6 +20,9 @@ SECTOR_MAP = {
 }
 
 FNO_CACHE = {"symbols": [], "date": ""}
+
+def ist_now():
+    return datetime.utcnow() + timedelta(hours=5, minutes=30)
 
 def get_redirect_uri():
     host = request.host
@@ -48,11 +52,11 @@ def save_config(cfg):
         json.dump(cfg, f, indent=2)
 
 def get_fno_symbols():
-    today = datetime.now().strftime("%Y-%m-%d")
+    today = ist_now().strftime("%Y-%m-%d")
     if FNO_CACHE["symbols"] and FNO_CACHE["date"] == today:
         return FNO_CACHE["symbols"]
     try:
-        r = requests.get("https://public.fyers.in/sym_details/NSE_FO.csv", timeout=15)
+        r = requests.get("https://public.fyers.in/sym_details/NSE_FO.csv", headers={"User-Agent": UA}, timeout=15)
         found = set(re.findall(r"NSE:([A-Z0-9&-]+?)\d{2}[A-Z]{3}FUT", r.text))
         exclude = {"NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "NIFTYNXT50"}
         syms = sorted([s for s in found if s not in exclude])
@@ -83,7 +87,7 @@ def calc_flow_score(v):
 @app.route("/")
 def home():
     cfg = load_config()
-    today = datetime.now().strftime("%Y-%m-%d")
+    today = ist_now().strftime("%Y-%m-%d")
     connected = bool(cfg.get("access_token") and cfg.get("token_date") == today)
     return render_template_string(HTML_PAGE, app_id=cfg.get("app_id",""), secret_id=cfg.get("secret_id",""), connected=connected)
 
@@ -110,11 +114,12 @@ def callback():
     res = requests.post(
         "https://api-t1.fyers.in/api/v3/validate-authcode",
         json={"grant_type": "authorization_code", "appIdHash": app_hash, "code": auth_code},
+        headers={"User-Agent": UA},
         timeout=15
     ).json()
     if res.get("s") == "ok" and res.get("access_token"):
         cfg["access_token"] = res["access_token"]
-        cfg["token_date"] = datetime.now().strftime("%Y-%m-%d")
+        cfg["token_date"] = ist_now().strftime("%Y-%m-%d")
         save_config(cfg)
         return redirect("/")
     return f"<h3>Fyers Token Error: {res}</h3><a href='/'>Go Back</a>"
@@ -122,16 +127,25 @@ def callback():
 @app.route("/api/scan")
 def api_scan():
     cfg = load_config()
-    today = datetime.now().strftime("%Y-%m-%d")
+    today = ist_now().strftime("%Y-%m-%d")
     if not (cfg.get("access_token") and cfg.get("token_date") == today):
         return jsonify({"error": "NOT_CONNECTED", "stocks": [], "sectors": []})
     syms = get_fno_symbols()
-    headers = {"Authorization": f"{cfg['app_id']}:{cfg['access_token']}"}
+    headers = {
+        "Authorization": f"{cfg['app_id']}:{cfg['access_token']}",
+        "User-Agent": UA,
+        "Accept": "application/json"
+    }
     stocks = []
+    last_err = ""
     for i in range(0, len(syms), 50):
         batch = [f"NSE:{s}-EQ" for s in syms[i:i+50]]
         try:
-            r = requests.get("https://api-t1.fyers.in/data/quotes", params={"symbols": ",".join(batch)}, headers=headers, timeout=10).json()
+            resp = requests.get("https://api-t1.fyers.in/data/quotes", params={"symbols": ",".join(batch)}, headers=headers, timeout=12)
+            if resp.status_code != 200:
+                last_err = f"HTTP {resp.status_code}: {resp.text[:120]}"
+                continue
+            r = resp.json()
             if r.get("s") == "ok" and r.get("d"):
                 for item in r["d"]:
                     v = item.get("v", {})
@@ -152,7 +166,10 @@ def api_scan():
                         "high": round(hi, 2), "low": round(lo, 2),
                         "vol": vol, "score": score, "tag": tag
                     })
-        except Exception:
+            else:
+                last_err = str(r.get("message", r))[:120]
+        except Exception as e:
+            last_err = str(e)[:120]
             continue
     sec_agg = {}
     for s in stocks:
@@ -160,7 +177,7 @@ def api_scan():
         if sec == "OTHER": continue
         sec_agg.setdefault(sec, []).append(s["score"])
     sectors = sorted([{"name": k, "avg": round(sum(v)/len(v), 1), "count": len(v)} for k, v in sec_agg.items()], key=lambda x: x["avg"], reverse=True)
-    return jsonify({"time": datetime.now().strftime("%H:%M:%S"), "count": len(stocks), "stocks": stocks, "sectors": sectors})
+    return jsonify({"time": ist_now().strftime("%H:%M:%S"), "count": len(stocks), "stocks": stocks, "sectors": sectors, "debug_err": last_err})
 
 HTML_PAGE = """<!DOCTYPE html>
 <html lang="en">
@@ -241,7 +258,7 @@ HTML_PAGE = """<!DOCTYPE html>
 </div>
 
 <script>
-let ALL_STOCKS = [], FILTER = 'FALL', SEL_SEC = 'ALL';
+let ALL_STOCKS = [], FILTER = 'FALL', SEL_SEC = 'ALL', LAST_ERR = '';
 function setFilter(f, btn){
   FILTER = f;
   document.querySelectorAll('.controls .btn').forEach(b=>b.classList.remove('active'));
@@ -263,7 +280,10 @@ function render(){
   });
   list.sort((a,b) => FILTER === 'UP' ? b.score - a.score : a.score - b.score);
   const tb = document.getElementById('tblBody');
-  if(!list.length){ tb.innerHTML = '<tr><td colspan="7" style="text-align:center;padding:20px;color:#64748b">No stocks match this filter right now.</td></tr>'; return; }
+  if(!list.length){
+    tb.innerHTML = `<tr><td colspan="7" style="text-align:center;padding:20px;color:#64748b">${LAST_ERR ? 'API Info: ' + LAST_ERR : 'No stocks match this filter right now.'}</td></tr>`;
+    return;
+  }
   tb.innerHTML = list.map(s => `
     <tr>
       <td><strong>${s.sym}</strong><div style="font-size:10px;color:#64748b">${s.sector}</div></td>
@@ -282,7 +302,8 @@ async function fetchLive(){
     const d = await r.json();
     if(d.error === 'NOT_CONNECTED') return;
     ALL_STOCKS = d.stocks || [];
-    document.getElementById('metaInfo').innerText = `${d.count} F&O Stocks • Updated ${d.time}`;
+    LAST_ERR = d.debug_err || '';
+    document.getElementById('metaInfo').innerText = `${d.count} F&O Stocks • Updated ${d.time} IST`;
     document.getElementById('secGrid').innerHTML = (d.sectors||[]).map(sec => `
       <div class="sec-pill ${SEL_SEC===sec.name?'active':''}" onclick="setSec('${sec.name}')">
         <div class="sec-name">${sec.name}</div>
