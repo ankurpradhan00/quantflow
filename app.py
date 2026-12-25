@@ -10,6 +10,7 @@ UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like 
 INDEX_MAP = {
     "NIFTY": "NSE:NIFTY50-INDEX",
     "BANKNIFTY": "NSE:NIFTYBANK-INDEX",
+    "FINNIFTY": "NSE:FINNIFTY-INDEX",
     "SENSEX": "BSE:SENSEX-INDEX"
 }
 
@@ -28,6 +29,7 @@ SECTOR_MAP = {
 }
 
 FNO_CACHE = {"symbols": [], "date": ""}
+OI_HISTORY = {}  # key: (date, idx, expiry, sc) -> list of snapshots
 
 def ist_now():
     return datetime.utcnow() + timedelta(hours=5, minutes=30)
@@ -89,7 +91,6 @@ def calc_flow_score(v):
     open_move = (lp - op) / max(op, 1) * 100
     open_score = max(0.0, min(1.0, (open_move + 2.5) / 5.0))
     chp_score = max(0.0, min(1.0, (chp + 3.5) / 7.0))
-    # Modified Intraday-first weighting: 55% Day Range + 35% Open Move + 10% Prev Close
     score = (pos_in_range * 55) + (open_score * 35) + (chp_score * 10)
     return int(round(max(1, min(99, score))))
 
@@ -209,14 +210,17 @@ def api_scan():
 @app.route("/api/oi")
 def api_oi():
     cfg = load_config()
-    today = ist_now().strftime("%Y-%m-%d")
+    now = ist_now()
+    today = now.strftime("%Y-%m-%d")
     if not (cfg.get("access_token") and cfg.get("token_date") == today):
         return jsonify({"error": "NOT_CONNECTED"})
     idx = request.args.get("index", "NIFTY").upper()
     expiry = request.args.get("expiry", "").strip()
+    sc = int(request.args.get("strikes", "5"))  # 5 => 11 strikes (5 above + ATM + 5 below)
+    interval = int(request.args.get("interval", "5"))
     symbol = INDEX_MAP.get(idx, "NSE:NIFTY50-INDEX")
     headers = {"Authorization": f"{cfg['app_id']}:{cfg['access_token']}", "User-Agent": UA, "Accept": "application/json"}
-    params = {"symbol": symbol, "strikecount": 8}
+    params = {"symbol": symbol, "strikecount": sc}
     if expiry:
         params["timestamp"] = expiry
     try:
@@ -226,14 +230,16 @@ def api_oi():
             return jsonify({"error": r.get("message", "Unable to fetch Option Chain")})
         data = r["data"]
         expiries = data.get("expiryData", [])[:6]
+        sel_exp = expiry or (expiries[0]["expiry"] if expiries else "")
         chain = data.get("optionsChain", [])
-        spot = 0.0
+        spot, spot_chp = 0.0, 0.0
         strikes = {}
         for item in chain:
             otype = item.get("option_type", "")
             sp = item.get("strike_price", -1)
             if otype == "" or sp == -1:
                 spot = float(item.get("ltp", 0) or 0)
+                spot_chp = round(float(item.get("ltpchp", 0) or 0), 2)
                 continue
             sp = int(sp) if float(sp).is_integer() else float(sp)
             strikes.setdefault(sp, {"strike": sp, "ce_oi": 0, "ce_chg": 0, "ce_ltp": 0, "pe_oi": 0, "pe_chg": 0, "pe_ltp": 0})
@@ -251,20 +257,65 @@ def api_oi():
         tot_pe_oi = sum(x["pe_oi"] for x in rows)
         tot_ce_chg = sum(x["ce_chg"] for x in rows)
         tot_pe_chg = sum(x["pe_chg"] for x in rows)
-        net_chg = tot_pe_chg - tot_ce_chg
+        put_minus_call = tot_pe_chg - tot_ce_chg
         pcr = round(tot_pe_oi / tot_ce_oi, 2) if tot_ce_oi > 0 else 0
+        chg_pcr = round(tot_pe_chg / tot_ce_chg, 2) if (tot_ce_chg > 0 and tot_pe_chg > 0) else None
         max_ce = max(rows, key=lambda x: x["ce_oi"])["strike"] if rows else 0
         max_pe = max(rows, key=lambda x: x["pe_oi"])["strike"] if rows else 0
         atm = min(rows, key=lambda x: abs(x["strike"] - spot))["strike"] if (rows and spot > 0) else 0
-        bias = "BULLISH (Put Writers Active)" if net_chg > 500000 else ("BEARISH (Call Writers Active)" if net_chg < -500000 else "SIDEWAYS / BALANCED")
+
+        # Record time-series snapshot per minute bucket
+        hkey = (today, idx, str(sel_exp), sc)
+        hist = OI_HISTORY.setdefault(hkey, [])
+        minute_num = now.hour * 60 + now.minute
+        time_lbl = now.strftime("%I:%M %p").lstrip("0").lower()
+        snap = {
+            "m": minute_num, "time": time_lbl, "spot": round(spot, 2),
+            "ce_chg": tot_ce_chg, "pe_chg": tot_pe_chg,
+            "diff": put_minus_call, "pcr": pcr
+        }
+        if not hist or hist[-1]["m"] != minute_num:
+            hist.append(snap)
+            if len(hist) > 400:
+                hist.pop(0)
+        else:
+            hist[-1] = snap
+
+        # Build interval-filtered Trending OI rows (newest first)
+        filtered = []
+        for s in hist:
+            if not filtered or (s["m"] - filtered[-1]["m"]) >= interval:
+                filtered.append(s)
+        if hist and filtered[-1]["m"] != hist[-1]["m"]:
+            filtered.append(hist[-1])
+
+        trending = []
+        for i, s in enumerate(filtered):
+            since_last = (s["diff"] - filtered[i-1]["diff"]) if i > 0 else 0
+            if since_last <= -100000:
+                reading = "Calls adding faster"
+            elif since_last >= 100000:
+                reading = "Puts adding faster"
+            else:
+                reading = "Mixed"
+            trending.append({
+                "time": s["time"], "spot": s["spot"],
+                "ce_chg": s["ce_chg"], "pe_chg": s["pe_chg"],
+                "diff": s["diff"], "since_last": since_last,
+                "pcr": s["pcr"], "reading": reading
+            })
+        trending.reverse()
+
+        summary_reading = "Puts adding faster" if put_minus_call > 500000 else ("Calls adding faster" if put_minus_call < -500000 else "Mixed / Balanced")
         return jsonify({
-            "time": ist_now().strftime("%H:%M:%S"),
-            "index": idx, "spot": round(spot, 2), "atm": atm,
-            "expiries": expiries, "selected_expiry": expiry or (expiries[0]["expiry"] if expiries else ""),
+            "time": now.strftime("%H:%M:%S"),
+            "index": idx, "spot": round(spot, 2), "spot_chp": spot_chp, "atm": atm,
+            "strike_total": len(rows), "expiries": expiries, "selected_expiry": sel_exp,
             "tot_ce_oi": tot_ce_oi, "tot_pe_oi": tot_pe_oi,
             "tot_ce_chg": tot_ce_chg, "tot_pe_chg": tot_pe_chg,
-            "net_chg": net_chg, "pcr": pcr, "max_ce": max_ce, "max_pe": max_pe,
-            "bias": bias, "rows": rows
+            "diff": put_minus_call, "pcr": pcr, "chg_pcr": chg_pcr,
+            "max_ce": max_ce, "max_pe": max_pe,
+            "reading": summary_reading, "trending": trending, "rows": rows
         })
     except Exception as e:
         return jsonify({"error": str(e)[:120]})
@@ -273,7 +324,7 @@ HTML_PAGE = """<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>QuantFlow Pro — Live F&O & Index OI</title>
+<title>QuantFlow Pro — Live F&O & Trending OI</title>
 <style>
   *{box-sizing:border-box;font-family:system-ui,-apple-system,sans-serif}
   body{margin:0;background:#f4f6f9;color:#111827}
@@ -293,21 +344,21 @@ HTML_PAGE = """<!DOCTYPE html>
   .btn.fall.active{background:#dc2626;color:#fff}.btn.up.active{background:#16a34a;color:#fff}
   input[type=text],input[type=password],select{padding:7px 10px;border:1px solid #cbd5e1;border-radius:8px;font-size:13px;background:#fff}
   table{width:100%;border-collapse:collapse;font-size:12.5px}
-  th{text-align:left;padding:8px 7px;background:#f8fafc;color:#475569;font-size:11px;text-transform:uppercase;border-bottom:1px solid #e2e8f0}
-  td{padding:8px 7px;border-bottom:1px solid #f1f5f9}
+  th{text-align:left;padding:8px 7px;background:#f8fafc;color:#475569;font-size:11px;text-transform:uppercase;border-bottom:1px solid #e2e8f0;white-space:nowrap}
+  td{padding:8px 7px;border-bottom:1px solid #f1f5f9;white-space:nowrap}
   tr:hover{background:#f8fafc}
   .score-box{display:inline-block;min-width:34px;text-align:center;padding:3px 6px;border-radius:6px;font-weight:800;color:#fff}
   .s-fall{background:#dc2626}.s-weak{background:#f97316}.s-mid{background:#64748b}.s-strong{background:#22c55e}.s-up{background:#15803d}
-  .tag{font-size:10px;font-weight:800;padding:2px 6px;border-radius:5px;display:inline-block}
+  .tag{font-size:10px;font-weight:800;padding:3px 7px;border-radius:99px;display:inline-block}
   .t-fall{background:#fee2e2;color:#b91c1c}.t-up{background:#dcfce7;color:#15803d}.t-mid{background:#f1f5f9;color:#475569}
   .t-ol{background:#fef3c7;color:#92400e;margin-left:4px}
   .pos{color:#15803d;font-weight:700}.neg{color:#dc2626;font-weight:700}
   .sym-link{color:#0f172a;text-decoration:none;font-weight:800}.sym-link:hover{color:#0284c7;text-decoration:underline}
-  .oi-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-bottom:12px}
-  .stat-box{background:#f8fafc;border:1px solid #e2e8f0;border-radius:10px;padding:10px}
-  .stat-lbl{font-size:11px;color:#64748b;font-weight:700}.stat-val{font-size:16px;font-weight:800;margin-top:3px}
+  .oi-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:10px;margin-bottom:12px}
+  .stat-box{background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:12px;box-shadow:0 1px 2px rgba(0,0,0,.04)}
+  .stat-lbl{font-size:11px;color:#64748b;font-weight:700;text-transform:uppercase}.stat-val{font-size:19px;font-weight:800;margin-top:4px}.stat-sub{font-size:11px;color:#64748b;margin-top:3px}
   .atm-row{background:#fef9c3 !important;font-weight:800}
-  .bar-wrap{height:7px;background:#e2e8f0;border-radius:4px;overflow:hidden;margin-top:3px;min-width:60px}
+  .bar-wrap{height:6px;background:#e2e8f0;border-radius:4px;overflow:hidden;margin-top:3px;min-width:55px}
   .bar-ce{height:100%;background:#dc2626}.bar-pe{height:100%;background:#16a34a}
 </style>
 </head>
@@ -359,25 +410,57 @@ HTML_PAGE = """<!DOCTYPE html>
 
   <!-- TAB 2: INDEX OI LIVE -->
   <div id="view-oi" class="view">
+    <div id="oiSummary" class="oi-grid"></div>
     <div class="card">
       <div class="controls">
-        <button class="btn active" onclick="setIdx('NIFTY',this)">NIFTY 50</button>
-        <button class="btn" onclick="setIdx('BANKNIFTY',this)">BANK NIFTY</button>
+        <button class="btn active" onclick="setIdx('NIFTY',this)">NIFTY</button>
+        <button class="btn" onclick="setIdx('BANKNIFTY',this)">BANKNIFTY</button>
+        <button class="btn" onclick="setIdx('FINNIFTY',this)">FINNIFTY</button>
         <button class="btn" onclick="setIdx('SENSEX',this)">SENSEX</button>
-        <select id="expSelect" onchange="fetchOI(true)" style="margin-left:auto;font-weight:700"><option value="">Nearest Expiry</option></select>
+        <select id="expSelect" onchange="fetchOI(true)" style="font-weight:700"><option value="">Nearest Expiry</option></select>
+        <select id="strikeSelect" onchange="fetchOI(false)">
+          <option value="3">7 nearest strikes</option>
+          <option value="5" selected>11 nearest strikes</option>
+          <option value="7">15 nearest strikes</option>
+        </select>
       </div>
-      <div id="oiSummary" class="oi-grid"></div>
+      <div class="controls" style="justify-content:space-between;border-top:1px solid #f1f5f9;padding-top:10px">
+        <div style="display:flex;gap:6px">
+          <button class="btn active" id="subTrendBtn" onclick="setOiSub('trend')">Trending OI</button>
+          <button class="btn" id="subChainBtn" onclick="setOiSub('chain')">Strike-wise OI</button>
+        </div>
+        <div style="display:flex;gap:6px" id="intBtns">
+          <button class="btn" onclick="setIntervalMin(3,this)">3 min</button>
+          <button class="btn active" onclick="setIntervalMin(5,this)">5 min</button>
+          <button class="btn" onclick="setIntervalMin(15,this)">15 min</button>
+        </div>
+      </div>
       <div style="font-size:11px;color:#64748b;margin-bottom:8px" id="oiMeta">Loading live Option Chain...</div>
-      <div style="overflow-x:auto">
+
+      <!-- SUB-VIEW A: TRENDING OI -->
+      <div id="oi-sub-trend" style="overflow-x:auto">
         <table>
           <thead>
             <tr>
-              <th>CE LTP</th><th>CE OI</th><th>CE Chg OI (Call Writers)</th>
-              <th style="text-align:center">STRIKE</th>
-              <th>PE Chg OI (Put Writers)</th><th>PE OI</th><th>PE LTP</th>
+              <th>Time</th><th id="thSpot">NIFTY</th><th>Call OI added</th><th>Put OI added</th>
+              <th>Put - Call</th><th>Since last</th><th>PCR</th><th>Reading</th>
             </tr>
           </thead>
-          <tbody id="oiBody"><tr><td colspan="7" style="text-align:center;padding:20px;color:#64748b">Select Index to load live OI...</td></tr></tbody>
+          <tbody id="trendBody"><tr><td colspan="8" style="text-align:center;padding:20px;color:#64748b">Live market-e prottek 3/5/15 min-e ekhane row add hobe...</td></tr></tbody>
+        </table>
+      </div>
+
+      <!-- SUB-VIEW B: STRIKE-WISE OI -->
+      <div id="oi-sub-chain" style="overflow-x:auto;display:none">
+        <table>
+          <thead>
+            <tr>
+              <th>CE LTP</th><th>CE OI</th><th>CE Chg OI</th>
+              <th style="text-align:center">STRIKE</th>
+              <th>PE Chg OI</th><th>PE OI</th><th>PE LTP</th>
+            </tr>
+          </thead>
+          <tbody id="oiBody"></tbody>
         </table>
       </div>
     </div>
@@ -401,7 +484,7 @@ HTML_PAGE = """<!DOCTYPE html>
 </div>
 
 <script>
-let ACTIVE_TAB = 'scan', ALL_STOCKS = [], ALL_SECTORS = [], FILTER = 'FALL', CUR_IDX = 'NIFTY', LAST_ERR = '';
+let ACTIVE_TAB = 'scan', ALL_STOCKS = [], ALL_SECTORS = [], FILTER = 'FALL', CUR_IDX = 'NIFTY', INT_MIN = 5, LAST_ERR = '';
 
 function switchTab(tab, btn){
   ACTIVE_TAB = tab;
@@ -422,10 +505,25 @@ function setFilter(f, btn){
 
 function setIdx(idx, btn){
   CUR_IDX = idx;
+  document.getElementById('thSpot').innerText = idx;
   document.getElementById('expSelect').innerHTML = '<option value="">Nearest Expiry</option>';
-  document.querySelectorAll('#view-oi .controls .btn').forEach(b=>b.classList.remove('active'));
+  document.querySelectorAll('#view-oi .controls:first-child .btn').forEach(b=>b.classList.remove('active'));
   btn.classList.add('active');
   fetchOI(false);
+}
+
+function setIntervalMin(m, btn){
+  INT_MIN = m;
+  document.querySelectorAll('#intBtns .btn').forEach(b=>b.classList.remove('active'));
+  btn.classList.add('active');
+  fetchOI(false);
+}
+
+function setOiSub(sub){
+  document.getElementById('oi-sub-trend').style.display = sub==='trend' ? 'block' : 'none';
+  document.getElementById('oi-sub-chain').style.display = sub==='chain' ? 'block' : 'none';
+  document.getElementById('subTrendBtn').classList.toggle('active', sub==='trend');
+  document.getElementById('subChainBtn').classList.toggle('active', sub==='chain');
 }
 
 function jumpSector(sec){
@@ -435,15 +533,23 @@ function jumpSector(sec){
 }
 
 function fmtNum(n){
-  const abs = Math.abs(n), sign = n < 0 ? '-' : '';
+  const abs = Math.abs(n), sign = n < 0 ? '-' : (n > 0 ? '+' : '');
   if(abs >= 1e7) return sign + (abs/1e7).toFixed(2) + ' Cr';
   if(abs >= 1e5) return sign + (abs/1e5).toFixed(2) + ' L';
   if(abs >= 1e3) return sign + (abs/1e3).toFixed(1) + ' K';
   return n.toString();
 }
+function fmtPlain(n){
+  const abs = Math.abs(n);
+  if(abs >= 1e7) return (abs/1e7).toFixed(2) + ' Cr';
+  if(abs >= 1e5) return (abs/1e5).toFixed(2) + ' L';
+  if(abs >= 1e3) return (abs/1e3).toFixed(1) + ' K';
+  return n.toString();
+}
 
 function scoreClass(s){ return s<=20?'s-fall':s<=38?'s-weak':s>=80?'s-up':s>=62?'s-strong':'s-mid'; }
 function tagClass(t){ return t==='ONE-WAY FALL'?'t-fall':t==='ONE-WAY UP'?'t-up':'t-mid'; }
+function readClass(r){ return r.includes('Calls')?'t-fall':(r.includes('Puts')?'t-up':'t-mid'); }
 
 function renderScan(){
   const q = document.getElementById('searchBox').value.trim().toUpperCase();
@@ -513,8 +619,9 @@ async function fetchScan(){
 async function fetchOI(userChanged){
   const expSel = document.getElementById('expSelect');
   const expVal = expSel.value || '';
+  const sc = document.getElementById('strikeSelect').value || '5';
   try{
-    const r = await fetch(`/api/oi?index=${CUR_IDX}&expiry=${encodeURIComponent(expVal)}`);
+    const r = await fetch(`/api/oi?index=${CUR_IDX}&expiry=${encodeURIComponent(expVal)}&strikes=${sc}&interval=${INT_MIN}`);
     const d = await r.json();
     if(d.error){
       document.getElementById('oiMeta').innerText = `Status: ${d.error}`;
@@ -523,14 +630,26 @@ async function fetchOI(userChanged){
     if(!userChanged && d.expiries && d.expiries.length && expSel.options.length <= 1){
       expSel.innerHTML = d.expiries.map(e => `<option value="${e.expiry}" ${e.expiry==d.selected_expiry?'selected':''}>Exp: ${e.date}</option>`).join('');
     }
-    document.getElementById('oiMeta').innerText = `${d.index} Spot: ${d.spot} • ATM: ${d.atm} • Updated ${d.time} IST`;
-    const biasColor = d.net_chg > 500000 ? '#15803d' : (d.net_chg < -500000 ? '#dc2626' : '#475569');
+    document.getElementById('oiMeta').innerText = `Newest first • ${d.strike_total} strikes around ${d.atm} • Sup ${d.max_pe} / Res ${d.max_ce} • Updated ${d.time} IST`;
     document.getElementById('oiSummary').innerHTML = `
-      <div class="stat-box"><div class="stat-lbl">INTRADAY OI BIAS</div><div class="stat-val" style="color:${biasColor};font-size:13px">${d.bias}</div></div>
-      <div class="stat-box"><div class="stat-lbl">NET CHG OI (PE - CE)</div><div class="stat-val" style="color:${biasColor}">${d.net_chg>0?'+':''}${fmtNum(d.net_chg)}</div></div>
-      <div class="stat-box"><div class="stat-lbl">TOTAL CE vs PE CHG OI</div><div class="stat-val" style="font-size:13px"><span class="neg">CE ${fmtNum(d.tot_ce_chg)}</span> | <span class="pos">PE ${fmtNum(d.tot_pe_chg)}</span></div></div>
-      <div class="stat-box"><div class="stat-lbl">PCR | SUP / RES</div><div class="stat-val" style="font-size:13px">PCR ${d.pcr} | <span class="pos">${d.max_pe}</span> / <span class="neg">${d.max_ce}</span></div></div>
+      <div class="stat-box"><div class="stat-lbl">Call OI Added</div><div class="stat-val neg">${fmtNum(d.tot_ce_chg)}</div><div class="stat-sub">${d.strike_total} strikes around ${d.atm}</div></div>
+      <div class="stat-box"><div class="stat-lbl">Put OI Added</div><div class="stat-val pos">${fmtNum(d.tot_pe_chg)}</div><div class="stat-sub">since the last close</div></div>
+      <div class="stat-box"><div class="stat-lbl">Put - Call</div><div class="stat-val ${d.diff>=0?'pos':'neg'}">${fmtNum(d.diff)}</div><div class="stat-sub">${d.reading}</div></div>
+      <div class="stat-box"><div class="stat-lbl">Change PCR</div><div class="stat-val">${d.chg_pcr !== null ? d.chg_pcr : '-'}</div><div class="stat-sub">Total PCR: ${d.pcr}</div></div>
+      <div class="stat-box"><div class="stat-lbl">${d.index} Now</div><div class="stat-val">${d.spot}</div><div class="stat-sub ${d.spot_chp>=0?'pos':'neg'}">${d.spot_chp>0?'+':''}${d.spot_chp}% today</div></div>
     `;
+    document.getElementById('trendBody').innerHTML = (d.trending||[]).map(t => `
+      <tr>
+        <td style="font-weight:700">${t.time}</td>
+        <td>${t.spot}</td>
+        <td class="neg">${fmtNum(t.ce_chg)}</td>
+        <td class="pos">${fmtNum(t.pe_chg)}</td>
+        <td class="${t.diff>=0?'pos':'neg'}">${fmtNum(t.diff)}</td>
+        <td class="${t.since_last>=0?'pos':'neg'}">${fmtNum(t.since_last)}</td>
+        <td style="font-weight:700">${t.pcr}</td>
+        <td><span class="tag ${readClass(t.reading)}">${t.reading}</span></td>
+      </tr>`).join('');
+
     const maxChg = Math.max(1, ...d.rows.map(x => Math.max(Math.abs(x.ce_chg), Math.abs(x.pe_chg))));
     document.getElementById('oiBody').innerHTML = d.rows.map(row => {
       const ceW = Math.min(100, Math.round((Math.abs(row.ce_chg)/maxChg)*100));
@@ -538,17 +657,11 @@ async function fetchOI(userChanged){
       return `
       <tr class="${row.strike===d.atm?'atm-row':''}">
         <td>${row.ce_ltp}</td>
-        <td style="color:#475569">${fmtNum(row.ce_oi)}</td>
-        <td>
-          <span class="${row.ce_chg>=0?'neg':'pos'}">${row.ce_chg>0?'+':''}${fmtNum(row.ce_chg)}</span>
-          <div class="bar-wrap"><div class="bar-ce" style="width:${ceW}%"></div></div>
-        </td>
+        <td style="color:#475569">${fmtPlain(row.ce_oi)}</td>
+        <td><span class="${row.ce_chg>=0?'neg':'pos'}">${fmtNum(row.ce_chg)}</span><div class="bar-wrap"><div class="bar-ce" style="width:${ceW}%"></div></div></td>
         <td style="text-align:center;font-weight:800;background:#f8fafc">${row.strike}</td>
-        <td>
-          <span class="${row.pe_chg>=0?'pos':'neg'}">${row.pe_chg>0?'+':''}${fmtNum(row.pe_chg)}</span>
-          <div class="bar-wrap"><div class="bar-pe" style="width:${peW}%"></div></div>
-        </td>
-        <td style="color:#475569">${fmtNum(row.pe_oi)}</td>
+        <td><span class="${row.pe_chg>=0?'pos':'neg'}">${fmtNum(row.pe_chg)}</span><div class="bar-wrap"><div class="bar-pe" style="width:${peW}%"></div></div></td>
+        <td style="color:#475569">${fmtPlain(row.pe_oi)}</td>
         <td>${row.pe_ltp}</td>
       </tr>`;
     }).join('');
