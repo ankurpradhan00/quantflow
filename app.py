@@ -17,14 +17,20 @@ except Exception:
 
 app = Flask(__name__)
 CONFIG_FILE = "fyers_config.json"
+FLOW_LOG_FILE = "flow_signals_log.json"
 IST = timezone(timedelta(hours=5, minutes=30))
 BASE = "https://api-t1.fyers.in"
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 
+NSE_HOLIDAYS = {
+    "2026-12-25", "2027-01-26", "2027-03-04", "2027-03-26",
+    "2027-04-14", "2027-05-01", "2027-08-15", "2027-10-02"
+}
+
 INDEX = {
     "NIFTY": "NSE:NIFTY50-INDEX",
     "BANKNIFTY": "NSE:NIFTYBANK-INDEX",
-    "FINNIFTY": "NSE:NIFTYBANK-INDEX" if False else "NSE:FINNIFTY-INDEX",
+    "FINNIFTY": "NSE:FINNIFTY-INDEX",
     "SENSEX": "BSE:SENSEX-INDEX"
 }
 
@@ -54,14 +60,16 @@ S = {"flow": [], "err": "", "at": "", "fno": {}, "fno_date": "", "nifty": 0.0}
 RADAR = {"running": False, "msg": "Auto-runs at 3:35 PM IST (or click Run ML Radar)", "data": None}
 STRUCT = {"running": False, "msg": "Auto-runs at 3:35 PM IST (or click Scan Weekly Structure)", "rows": [], "at": ""}
 REV = {
-    "running": False, "msg": "Auto-trains & scans LIVE 1D reversals (Locks at 3:35 PM IST)",
+    "running": False, "msg": "2-Day Option Reversal Sniper (Meta-ML + Absorption + Weekly Context)",
     "mode": "IDLE", "at": "", "bull": [], "bear": [], "bull_hr": "", "bear_hr": ""
 }
 REV_MODEL = {"date": "", "bull_clf": None, "bear_clf": None, "bull_hr": "", "bear_hr": ""}
-LIVE_OHLC = {}     # sym -> (o, h, l, lp, vol, chg) updated by scan() for live 1D candle
-DAILY_CACHE = {}   # (today, sym) -> daily candles
-WEEKLY_MAP = {}    # sym -> weekly zigzag data
-DESK_CACHE = {}    # (today, u, exp) -> {"ts": ..., "data": ...}
+FLOW_LOG = {"session_date": "", "items": {}}
+FLOW_LOG_LOCK = threading.Lock()
+LIVE_OHLC = {}
+DAILY_CACHE = {}
+WEEKLY_MAP = {}
+DESK_CACHE = {}
 EOD_DONE = {"date": ""}
 TICKS = defaultdict(lambda: deque(maxlen=25))
 OR, DESK, STRADDLE_CACHE, HW_CACHE = {}, defaultdict(lambda: deque(maxlen=200)), {}, {}
@@ -78,6 +86,59 @@ WS_LOCK = threading.Lock()
 now = lambda: datetime.now(IST)
 today = lambda: now().strftime("%Y-%m-%d")
 clamp = lambda x, a=-1.0, b=1.0: max(a, min(b, x))
+
+def is_trading_day(dt):
+    return dt.weekday() < 5 and dt.strftime("%Y-%m-%d") not in NSE_HOLIDAYS
+
+def load_flow_log():
+    if os.path.exists(FLOW_LOG_FILE):
+        try:
+            with open(FLOW_LOG_FILE, "r") as f:
+                data = json.load(f)
+                if isinstance(data, dict) and "items" in data:
+                    FLOW_LOG["session_date"] = data.get("session_date", "")
+                    FLOW_LOG["items"] = data.get("items", {})
+        except Exception:
+            pass
+
+def save_flow_log():
+    try:
+        with open(FLOW_LOG_FILE, "w") as f:
+            json.dump(FLOW_LOG, f)
+    except Exception:
+        pass
+
+def maybe_reset_flow_log():
+    t = now()
+    td = t.strftime("%Y-%m-%d")
+    with FLOW_LOG_LOCK:
+        if is_trading_day(t) and t.strftime("%H:%M") >= "08:00" and FLOW_LOG.get("session_date") != td:
+            FLOW_LOG["session_date"] = td
+            FLOW_LOG["items"] = {}
+            SINCE.clear()
+            CONF.clear()
+            save_flow_log()
+
+def record_flow_signal(sym, sig, ltp, row_snap=None):
+    if not sig:
+        return
+    maybe_reset_flow_log()
+    with FLOW_LOG_LOCK:
+        items = FLOW_LOG["items"]
+        if sym not in items:
+            items[sym] = {
+                "sig": sig,
+                "sig_at": now().strftime("%H:%M"),
+                "sig_ltp": round(float(ltp), 2),
+                "snap": row_snap or {}
+            }
+        else:
+            items[sym]["sig"] = sig
+            if row_snap:
+                items[sym]["snap"] = row_snap
+        save_flow_log()
+
+load_flow_log()
 
 def load_config():
     cfg = {
@@ -214,7 +275,7 @@ def act(o):
     add, up = o.get("oich", 0) > 0, o.get("ltpch", 0) > 0
     return ("Buying" if up else "Writing") if add else ("Covering" if up else "Exit")
 
-# ---------- 1. INTRADAY FLOW + 10-POINT CONFIRMATION ----------
+# ---------- 1. INTRADAY FLOW + 10-POINT CONFIRMATION + PERSISTENT LOG ----------
 def path_stats(s, h, above):
     n, a = PATH.get((today(), s), (0, 0))
     n, a = n + 1, a + above
@@ -224,12 +285,20 @@ def path_stats(s, h, above):
     return {"vwap_frac": a / n, "er": (px[-1] - px[0]) / path if len(px) >= 6 and path else 0}
 
 def merged(r):
+    res = dict(r)
     c = CONF.get(r["sym"])
-    if not c or time.time() - c["ts"] > 360:
-        return r
-    v = dict(c["view"])
-    v["sig"] = v["sig"] or r["sig"]
-    return {**r, **v}
+    if c and time.time() - c["ts"] <= 360:
+        v = dict(c["view"])
+        v["sig"] = v["sig"] or res["sig"]
+        res.update(v)
+    logged = FLOW_LOG["items"].get(r["sym"])
+    if logged:
+        res["sig"] = res["sig"] or logged["sig"]
+        res["sig_at"] = logged["sig_at"]
+        res["sig_ltp"] = logged["sig_ltp"]
+        if logged["sig_ltp"] > 0 and res.get("ltp"):
+            res["sig_move"] = round(((res["ltp"] - logged["sig_ltp"]) / logged["sig_ltp"]) * 100, 2)
+    return res
 
 def fut_oi(s):
     d = next(iter(api("/data/depth", symbol=fno()[s], ohlcv_flag=1)["d"].values()))
@@ -313,6 +382,8 @@ def evaluate(r, rows):
         "why": ", ".join(k for k, ok in checks.items() if ok)
     }
     CONF[s] = {"ts": time.time(), "view": view}
+    if sig:
+        record_flow_signal(s, sig, lp, {**r, **view})
 
 def confirm(rows):
     def rank(r):
@@ -338,6 +409,7 @@ def confirm(rows):
     ROT[0] += 6
 
 def scan():
+    maybe_reset_flow_log()
     syms = sorted(fno())
     names = ["NSE:NIFTY50-INDEX"] + [f"NSE:{s}-EQ" for s in syms]
     q = {}
@@ -387,11 +459,14 @@ def scan():
             sig = "EARLY RISE"
         elif v5 <= -0.3 and surge >= 1.8 and lp < atp and rs < -0.2 and abs(chg) < 3:
             sig = "EARLY FALL"
-        out.append({
+        row_obj = {
             "sym": s, "sector": SECTOR.get(s, "OTHER"), "score": score, "sig": sig,
             "ltp": round(lp, 2), "chg": round(chg, 2), "v5": round(v5, 2), "surge": round(surge, 1),
             "atp": atp, "vol": vol, "eff": eff, "rs": round(rs, 2), **path_stats(s, h, lp > atp)
-        })
+        }
+        if sig:
+            record_flow_signal(s, sig, lp, row_obj)
+        out.append(row_obj)
     S["flow"], S["at"], S["err"] = [merged(r) for r in out], t.strftime("%H:%M:%S"), ""
     confirm(out)
 
@@ -685,16 +760,16 @@ def radar_job():
     finally:
         RADAR["running"] = False
 
-# ---------- 4. ADVANCED ML REVERSAL RADAR (1D TRIPLE-BARRIER 1.5R + LIVE BLINKING) ----------
+# ---------- 4. 2-DAY OPTION REVERSAL SNIPER (META-ML + HARD ABSORPTION + WEEKLY SOFT FEATURES + DATE) ----------
 def rev_features_from_bars(bars, with_labels=True):
     a = np.array(bars, float)
-    if len(a) < 55:
+    if len(a) < 65:
         return []
     ts, o, h, l, cl, v = a[:, :6].T
     tr = np.maximum(h[1:], cl[:-1]) - np.minimum(l[1:], cl[:-1])
     out = []
-    end_i = len(cl) - 4 if with_labels else len(cl)
-    start_i = 50 if with_labels else len(cl) - 1
+    end_i = len(cl) - 3 if with_labels else len(cl)
+    start_i = 60 if with_labels else len(cl) - 1
     for i in range(start_i, end_i):
         atr = float(tr[i-14:i].mean()) or 1.0
         rng = float(h[i] - l[i]) or 0.05
@@ -706,15 +781,27 @@ def rev_features_from_bars(bars, with_labels=True):
         lo5, hi5 = float(l[i-5:i].min()), float(h[i-5:i].max())
         lo10, hi10 = float(l[i-10:i].min()), float(h[i-10:i].max())
         lo20, hi20 = float(l[i-20:i].min()), float(h[i-20:i].max())
+        lo60, hi60 = float(l[i-60:i].min()), float(h[i-60:i].max())
         eq20 = (hi20 + lo20) * 0.5
+        eq60 = (hi60 + lo60) * 0.5
         lw_ratio = (min(o[i], cl[i]) - l[i]) / rng
         uw_ratio = (h[i] - max(o[i], cl[i])) / rng
         bull_sw5 = float(l[i] < lo5 and cl[i] > lo5)
         bull_sw10 = float(l[i] < lo10 and cl[i] > lo10)
         bear_sw5 = float(h[i] > hi5 and cl[i] < hi5)
         bear_sw10 = float(h[i] > hi10 and cl[i] < hi10)
+        stretch20 = (cl[i] - sma20) / atr
+
+        w_mom = (cl[i] - cl[i-20]) / atr
+        w_trend_soft = (sma20 - sma50) / atr
+        w_eq_dist = (cl[i] - eq60) / atr
+        w_pos60 = (cl[i] - lo60) / max(hi60 - lo60, 0.05)
+
+        bull_gate = (clv >= 0.55) and (bull_sw5 > 0 or bull_sw10 > 0 or stretch20 <= -0.6 or cl[i] <= eq20)
+        bear_gate = (clv <= 0.45) and (bear_sw5 > 0 or bear_sw10 > 0 or stretch20 >= 0.6 or cl[i] >= eq20)
+
         f = [
-            (cl[i] - sma20) / atr,
+            stretch20,
             (cl[i] - sma50) / atr,
             (cl[i] - eq20) / atr,
             (cl[i] - cl[i-3]) / atr,
@@ -729,29 +816,34 @@ def rev_features_from_bars(bars, with_labels=True):
             bull_sw10,
             bear_sw5,
             bear_sw10,
-            float(cl[i] > o[i])
+            float(cl[i] > o[i]),
+            w_mom,
+            w_trend_soft,
+            w_eq_dist,
+            w_pos60
         ]
         yb = ys = None
         if with_labels:
-            b_tgt, b_sl = cl[i] + 1.5 * atr, cl[i] - 1.0 * atr
-            s_tgt, s_sl = cl[i] - 1.5 * atr, cl[i] + 1.0 * atr
+            b_tgt, b_sl = cl[i] + 1.2 * atr, cl[i] - 0.8 * atr
+            s_tgt, s_sl = cl[i] - 1.2 * atr, cl[i] + 0.8 * atr
             yb = 0
-            for k in range(1, 5):
+            for k in range(1, 4):
                 if l[i+k] <= b_sl:
                     yb = 0; break
                 if h[i+k] >= b_tgt:
                     yb = 1; break
             ys = 0
-            for k in range(1, 5):
+            for k in range(1, 4):
                 if h[i+k] >= s_sl:
                     ys = 0; break
                 if l[i+k] <= s_tgt:
                     ys = 1; break
         meta = {
             "atr": round(atr, 2), "clv": round(clv * 100), "rvol": round(rvol, 2),
-            "stretch": round((cl[i] - sma20) / atr, 2),
+            "stretch": round(stretch20, 2),
             "bull_sw": bool(bull_sw5 or bull_sw10), "bear_sw": bool(bear_sw5 or bear_sw10),
             "in_disc": cl[i] <= eq20, "in_prem": cl[i] >= eq20,
+            "bull_gate": bull_gate, "bear_gate": bear_gate,
             "close": round(float(cl[i]), 2), "high": round(float(h[i]), 2), "low": round(float(l[i]), 2)
         }
         out.append((int(ts[i]), f, yb, ys, meta))
@@ -761,50 +853,58 @@ def train_reversal_model():
     if HistGradientBoostingClassifier is None:
         raise Exception("scikit-learn not installed yet")
     syms = sorted(fno())
-    by_day = defaultdict(list)
+    by_day_bull, by_day_bear = defaultdict(list), defaultdict(list)
     for n, s in enumerate(syms):
-        REV["msg"] = f"Loading 1D history for ML Reversal: {n+1}/{len(syms)} ({s})"
+        REV["msg"] = f"Meta-ML Loading 1D history: {n+1}/{len(syms)} ({s})"
         try:
             c = get_daily_cached(s)
-            if len(c) >= 65:
-                for ts, f, yb, ys, _ in rev_features_from_bars(c, with_labels=True):
-                    by_day[ts].append((f, yb, ys))
+            if len(c) >= 70:
+                for ts, f, yb, ys, m in rev_features_from_bars(c, with_labels=True):
+                    if m["bull_gate"]:
+                        by_day_bull[ts].append((f, yb))
+                    if m["bear_gate"]:
+                        by_day_bear[ts].append((f, ys))
         except Exception:
             pass
-    days = sorted(by_day.keys())
-    if len(days) < 60:
-        raise Exception("Not enough historical days to train Reversal ML")
-    train_days, test_days = days[:-40], days[-40:]
-    X_tr = np.array([r[0] for d in train_days for r in by_day[d]], float)
-    yb_tr = np.array([r[1] for d in train_days for r in by_day[d]], int)
-    ys_tr = np.array([r[2] for d in train_days for r in by_day[d]], int)
 
-    REV["msg"] = "Training Gradient Boosted Trees (Triple-Barrier 1.5R)..."
-    bull_clf = HistGradientBoostingClassifier(max_iter=60, max_depth=4, learning_rate=0.08, min_samples_leaf=30, random_state=42)
-    bear_clf = HistGradientBoostingClassifier(max_iter=60, max_depth=4, learning_rate=0.08, min_samples_leaf=30, random_state=42)
-    bull_clf.fit(X_tr, yb_tr)
-    bear_clf.fit(X_tr, ys_tr)
+    all_days = sorted(set(by_day_bull.keys()) | set(by_day_bear.keys()))
+    if len(all_days) < 60:
+        raise Exception("Not enough historical days to train Meta-ML")
+    train_days, test_days = all_days[:-40], all_days[-40:]
 
-    # 40-day walk-forward hit rate at 1.5R
+    Xb_tr = np.array([r[0] for d in train_days for r in by_day_bull[d]], float)
+    yb_tr = np.array([r[1] for d in train_days for r in by_day_bull[d]], int)
+    Xs_tr = np.array([r[0] for d in train_days for r in by_day_bear[d]], float)
+    ys_tr = np.array([r[1] for d in train_days for r in by_day_bear[d]], int)
+
+    REV["msg"] = "Training 2-Day Option Meta-ML (1.5R Fast Impulse)..."
+    bull_clf = HistGradientBoostingClassifier(max_iter=70, max_depth=4, learning_rate=0.06, min_samples_leaf=25, random_state=42)
+    bear_clf = HistGradientBoostingClassifier(max_iter=70, max_depth=4, learning_rate=0.06, min_samples_leaf=25, random_state=42)
+    bull_clf.fit(Xb_tr, yb_tr)
+    bear_clf.fit(Xs_tr, ys_tr)
+
     b_hits, s_hits = [], []
     for d in test_days:
-        Xt = np.array([r[0] for r in by_day[d]], float)
-        ybt = np.array([r[1] for r in by_day[d]], int)
-        yst = np.array([r[2] for r in by_day[d]], int)
-        pb = bull_clf.predict_proba(Xt)[:, 1]
-        ps = bear_clf.predict_proba(Xt)[:, 1]
-        for j in np.argsort(pb)[-3:]:
-            if pb[j] >= 0.28:
-                b_hits.append(ybt[j])
-        for j in np.argsort(ps)[-3:]:
-            if ps[j] >= 0.28:
-                s_hits.append(yst[j])
+        if by_day_bull[d]:
+            Xt = np.array([r[0] for r in by_day_bull[d]], float)
+            yt = np.array([r[1] for r in by_day_bull[d]], int)
+            pb = bull_clf.predict_proba(Xt)[:, 1]
+            for j in np.argsort(pb)[-2:]:
+                if pb[j] >= 0.38:
+                    b_hits.append(yt[j])
+        if by_day_bear[d]:
+            Xt = np.array([r[0] for r in by_day_bear[d]], float)
+            yt = np.array([r[1] for r in by_day_bear[d]], int)
+            ps = bear_clf.predict_proba(Xt)[:, 1]
+            for j in np.argsort(ps)[-2:]:
+                if ps[j] >= 0.38:
+                    s_hits.append(yt[j])
 
     REV_MODEL["date"] = today()
     REV_MODEL["bull_clf"] = bull_clf
     REV_MODEL["bear_clf"] = bear_clf
-    REV_MODEL["bull_hr"] = f"40D Backtest (1.5R): {100*np.mean(b_hits):.0f}% Hit Rate ({len(b_hits)} setups)" if b_hits else "40D Backtest: calibrating"
-    REV_MODEL["bear_hr"] = f"40D Backtest (1.5R): {100*np.mean(s_hits):.0f}% Hit Rate ({len(s_hits)} setups)" if s_hits else "40D Backtest: calibrating"
+    REV_MODEL["bull_hr"] = f"40D Backtest (1.5R in 3D): {100*np.mean(b_hits):.0f}% Hit Rate ({len(b_hits)} top setups)" if b_hits else "40D Backtest: calibrating"
+    REV_MODEL["bear_hr"] = f"40D Backtest (1.5R in 3D): {100*np.mean(s_hits):.0f}% Hit Rate ({len(s_hits)} top setups)" if s_hits else "40D Backtest: calibrating"
 
 def rev_scan_job(force_retrain=False, lock_eod=False):
     try:
@@ -813,15 +913,15 @@ def rev_scan_job(force_retrain=False, lock_eod=False):
 
         t = now()
         hm = t.strftime("%H:%M")
-        is_live = (t.weekday() < 5) and ("09:15" <= hm < "15:30") and (not lock_eod)
+        is_live = is_trading_day(t) and ("09:15" <= hm < "15:30") and (not lock_eod)
         mode_lbl = "LIVE" if is_live else "LOCKED"
 
         syms = sorted(fno())
         bull_cands, bear_cands = [], []
-        X_list, meta_list = [], []
+        Xb_list, mb_list, Xs_list, ms_list = [], [], [], []
         for s in syms:
             c = DAILY_CACHE.get((today(), s))
-            if not c or len(c) < 55:
+            if not c or len(c) < 65:
                 continue
             bars = list(c)
             if is_live and s in LIVE_OHLC:
@@ -833,50 +933,63 @@ def rev_scan_job(force_retrain=False, lock_eod=False):
                 else:
                     bars.append(live_bar)
             feat_rows = rev_features_from_bars(bars, with_labels=False)
-            if feat_rows:
-                _, f, _, _, meta = feat_rows[-1]
-                X_list.append(f)
-                meta_list.append((s, meta))
+            if not feat_rows:
+                continue
+            ts_sig, f, _, _, meta = feat_rows[-1]
+            meta["sig_date"] = datetime.fromtimestamp(ts_sig, IST).strftime("%d %b")
 
-        if X_list:
-            Xm = np.array(X_list, float)
-            pb = REV_MODEL["bull_clf"].predict_proba(Xm)[:, 1]
-            ps = REV_MODEL["bear_clf"].predict_proba(Xm)[:, 1]
-            for idx_i, (s, m) in enumerate(meta_list):
-                p_bull, p_bear = float(pb[idx_i]), float(ps[idx_i])
-                # Bullish Reversal Confluence
-                if p_bull >= 0.25 and (m["in_disc"] or m["stretch"] <= -0.8 or m["bull_sw"]):
+            w_info = WEEKLY_MAP.get(s) or analyze_weekly(s, bars)
+            w_tag = f"W-{w_info['trend'][:4]} {w_info['wave']}" if w_info else "W-N/A"
+            w_dir = (1 if w_info["trend"] == "BULLISH" else -1) * (1 if w_info["wave"] == "RUN" else -1) if w_info else 0
+            meta["w_tag"] = w_tag
+            meta["w_dir"] = w_dir
+
+            if meta["bull_gate"]:
+                Xb_list.append(f); mb_list.append((s, meta))
+            if meta["bear_gate"]:
+                Xs_list.append(f); ms_list.append((s, meta))
+
+        if Xb_list:
+            pb = REV_MODEL["bull_clf"].predict_proba(np.array(Xb_list, float))[:, 1]
+            for i, (s, m) in enumerate(mb_list):
+                pr = float(pb[i])
+                if pr >= 0.34:
                     tags = []
                     if m["bull_sw"]: tags.append("Liq Sweep")
-                    if m["clv"] >= 60 and m["rvol"] >= 1.1: tags.append("Absorption")
-                    if m["stretch"] <= -1.2: tags.append("Oversold Stretch")
-                    if m["in_disc"]: tags.append("Discount")
+                    if m["clv"] >= 65 and m["rvol"] >= 1.1: tags.append("Absorption")
+                    if m["stretch"] <= -1.0: tags.append("Oversold")
+                    if m["w_dir"] == 1: tags.append("W-Aligned")
                     bull_cands.append({
-                        "sym": s, "sector": SECTOR.get(s, "OTHER"), "prob": round(p_bull * 100, 1),
-                        "ltp": m["close"], "tgt": round(m["close"] + 1.5 * m["atr"], 2),
-                        "sl": round(m["close"] - 1.0 * m["atr"], 2),
-                        "rvol": m["rvol"], "clv": m["clv"], "tags": ", ".join(tags) or "ML Bottom",
-                        "oi": None, "oi_tag": "–", "rank": p_bull + 0.03 * len(tags)
+                        "sym": s, "sector": SECTOR.get(s, "OTHER"), "prob": round(pr * 100, 1),
+                        "w_tag": m["w_tag"], "sig_date": m["sig_date"], "ltp": m["close"],
+                        "tgt": round(m["close"] + 1.2 * m["atr"], 2),
+                        "sl": round(m["close"] - 0.8 * m["atr"], 2),
+                        "rvol": m["rvol"], "clv": m["clv"], "tags": ", ".join(tags) or "Absorption",
+                        "oi": None, "oi_tag": "–", "rank": pr + (0.04 if m["w_dir"] == 1 else 0) + 0.02 * len(tags)
                     })
-                # Bearish Reversal Confluence
-                if p_bear >= 0.25 and (m["in_prem"] or m["stretch"] >= 0.8 or m["bear_sw"]):
+
+        if Xs_list:
+            ps = REV_MODEL["bear_clf"].predict_proba(np.array(Xs_list, float))[:, 1]
+            for i, (s, m) in enumerate(ms_list):
+                pr = float(ps[i])
+                if pr >= 0.34:
                     tags = []
                     if m["bear_sw"]: tags.append("Liq Sweep")
-                    if m["clv"] <= 40 and m["rvol"] >= 1.1: tags.append("Distribution")
-                    if m["stretch"] >= 1.2: tags.append("Overbought Stretch")
-                    if m["in_prem"]: tags.append("Premium")
+                    if m["clv"] <= 35 and m["rvol"] >= 1.1: tags.append("Distribution")
+                    if m["stretch"] >= 1.0: tags.append("Overbought")
+                    if m["w_dir"] == -1: tags.append("W-Aligned")
                     bear_cands.append({
-                        "sym": s, "sector": SECTOR.get(s, "OTHER"), "prob": round(p_bear * 100, 1),
-                        "ltp": m["close"], "tgt": round(m["close"] - 1.5 * m["atr"], 2),
-                        "sl": round(m["close"] + 1.0 * m["atr"], 2),
-                        "rvol": m["rvol"], "clv": m["clv"], "tags": ", ".join(tags) or "ML Top",
-                        "oi": None, "oi_tag": "–", "rank": p_bear + 0.03 * len(tags)
+                        "sym": s, "sector": SECTOR.get(s, "OTHER"), "prob": round(pr * 100, 1),
+                        "w_tag": m["w_tag"], "sig_date": m["sig_date"], "ltp": m["close"],
+                        "tgt": round(m["close"] - 1.2 * m["atr"], 2),
+                        "sl": round(m["close"] + 0.8 * m["atr"], 2),
+                        "rvol": m["rvol"], "clv": m["clv"], "tags": ", ".join(tags) or "Distribution",
+                        "oi": None, "oi_tag": "–", "rank": pr + (0.04 if m["w_dir"] == -1 else 0) + 0.02 * len(tags)
                     })
 
-        bull_top = sorted(bull_cands, key=lambda x: x["rank"], reverse=True)[:8]
-        bear_top = sorted(bear_cands, key=lambda x: x["rank"], reverse=True)[:8]
+        bull_top = sorted(bull_cands, key=lambda x: x["rank"], reverse=True)[:4]
+        bear_top = sorted(bear_cands, key=lambda x: x["rank"], reverse=True)[:4]
 
-        # Attach Futures OI confirmation for top candidates
         for side_lbl, arr in (("BULL", bull_top), ("BEAR", bear_top)):
             for item in arr:
                 try:
@@ -1166,22 +1279,21 @@ def get_structure_detail(sym):
 def master_poller():
     while True:
         try:
+            maybe_reset_flow_log()
             t = now()
             hm = t.strftime("%H:%M")
-            is_wd = t.weekday() < 5
-            live = is_wd and "09:15" <= hm <= "15:30"
+            is_td = is_trading_day(t)
+            live = is_td and "09:15" <= hm <= "15:30"
 
             if connected():
                 if live or (today(), "NIFTY", "") not in DESK_CACHE:
                     record_all_indices()
                 if live or not S["flow"]:
                     scan()
-                # Live blinking 1D Reversal update during market hours (if model already trained today)
                 if live and REV_MODEL["date"] == today() and not REV["running"]:
                     REV["running"] = True
                     rev_scan_job(force_retrain=False, lock_eod=False)
-                # Auto EOD Job at 3:35 PM (ML Radar + Market Structure + Lock Reversal Radar)
-                if is_wd and hm >= "15:35" and EOD_DONE["date"] != today():
+                if is_td and hm >= "15:35" and EOD_DONE["date"] != today():
                     EOD_DONE["date"] = today()
                     if not RADAR["running"]:
                         RADAR.update(running=True, msg="Auto EOD: Running ML Radar...")
@@ -1241,11 +1353,27 @@ def callback():
 
 @app.route("/api/flow")
 def api_flow():
+    maybe_reset_flow_log()
     if request.args.get("now") == "1" and connected():
         threading.Thread(target=scan, daemon=True).start()
+    rows = [merged(r) for r in S["flow"]] if S["flow"] else []
+    if not rows and FLOW_LOG["items"]:
+        for sym, info in FLOW_LOG["items"].items():
+            snap = dict(info.get("snap") or {})
+            snap.setdefault("sym", sym)
+            snap.setdefault("sector", SECTOR.get(sym, "OTHER"))
+            snap.setdefault("score", 50)
+            snap.setdefault("ltp", info.get("sig_ltp", 0))
+            snap.setdefault("chg", 0)
+            snap.setdefault("v5", 0)
+            snap["sig"] = info["sig"]
+            snap["sig_at"] = info["sig_at"]
+            snap["sig_ltp"] = info["sig_ltp"]
+            rows.append(snap)
     return jsonify(
-        ok=connected(), rows=S["flow"], sectors=build_sectors(S["flow"]),
-        at=S["at"], nifty=S["nifty"], err=S["err"]
+        ok=connected(), rows=rows, sectors=build_sectors(rows),
+        at=S["at"], session_date=FLOW_LOG.get("session_date", ""),
+        nifty=S["nifty"], err=S["err"]
     )
 
 @app.route("/api/desk")
@@ -1305,7 +1433,7 @@ def api_radar():
 def api_reversals():
     if request.method == "POST" and connected() and not REV["running"]:
         retrain = request.args.get("retrain") == "1"
-        REV.update(running=True, msg="Starting Advanced 1D ML Reversal Engine...")
+        REV.update(running=True, msg="Starting 2-Day Option Meta-ML Reversal Sniper...")
         threading.Thread(target=rev_scan_job, args=(retrain, False), daemon=True).start()
     return jsonify(REV)
 
@@ -1334,7 +1462,7 @@ HTML_PAGE = """<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>QuantFlow Master v7.4</title>
+<title>QuantFlow Master v7.6</title>
 <style>
   *{box-sizing:border-box;font-family:system-ui,-apple-system,sans-serif}
   body{margin:0;background:#f4f6f9;color:#111827}
@@ -1376,7 +1504,7 @@ HTML_PAGE = """<!DOCTYPE html>
 </head>
 <body>
 <header>
-  <div class="brand">Quant<span>Flow</span> v7.4 <span style="font-size:11px;color:#38bdf8;font-weight:600">ML + WS</span></div>
+  <div class="brand">Quant<span>Flow</span> v7.6 <span style="font-size:11px;color:#38bdf8;font-weight:600">FLOW LOG</span></div>
   <div style="display:flex;gap:8px;align-items:center">
     <span class="badge {{ 'ok' if connected else 'off' }}">{{ 'FYERS LIVE' if connected else 'NOT CONNECTED' }}</span>
     <button class="btn" style="padding:5px 9px" onclick="document.getElementById('loginBox').style.display='block'">Fyers Login</button>
@@ -1407,7 +1535,7 @@ HTML_PAGE = """<!DOCTYPE html>
     <div class="card">
       <div class="controls">
         <select id="flowFilter" onchange="renderFlow()">
-          <option value="sig">Confirmed &amp; Early Signals</option>
+          <option value="sig">Confirmed &amp; Early Signals (All Day Log)</option>
           <option value="up">Strongest Up (Score &darr;)</option>
           <option value="dn">Strongest Fall (Score &uarr;)</option>
         </select>
@@ -1418,7 +1546,7 @@ HTML_PAGE = """<!DOCTYPE html>
       </div>
       <div style="overflow-x:auto">
         <table>
-          <thead><tr><th>Stock (TV)</th><th>Score</th><th>Signal</th><th>Checks</th><th>Fut OI %</th><th>Opt Bias</th><th>RVOL</th><th>5m %</th><th>LTP / Day%</th></tr></thead>
+          <thead><tr><th>Stock (TV)</th><th>Score</th><th>Signal &amp; Trigger Time</th><th>Checks</th><th>Fut OI %</th><th>Opt Bias</th><th>RVOL</th><th>5m %</th><th>LTP / Day%</th></tr></thead>
           <tbody id="flowBody"><tr><td colspan="9" style="text-align:center;padding:20px;color:#64748b">Waiting for live scan...</td></tr></tbody>
         </table>
       </div>
@@ -1441,11 +1569,11 @@ HTML_PAGE = """<!DOCTYPE html>
     </div>
   </div>
 
-  <!-- TAB 3: ADVANCED 1D ML REVERSAL RADAR -->
+  <!-- TAB 3: 2-DAY OPTION REVERSAL SNIPER -->
   <div id="view-rev" class="view">
     <div class="card">
       <div class="controls" style="margin-bottom:4px">
-        <strong style="font-size:15px">🔄 Reversal Radar (1D Gradient Boosted ML + 1.5R Triple-Barrier + OI)</strong>
+        <strong style="font-size:15px">🔄 Reversal Radar (2-Day Option Meta-ML • 1.5R in 3D • Hard Absorption)</strong>
         <button class="btn" style="background:#0284c7;color:#fff;margin-left:auto" onclick="runRev(false)">&#9889; Scan 1D Reversals</button>
       </div>
       <div id="revMsg" style="font-size:12px;color:#0284c7;font-weight:700">Live market-e forming 1D candle blink korbe; 3:35 PM close-e LOCK hoye jabe.</div>
@@ -1581,7 +1709,7 @@ async function fetchFlow(force){
   FLOW_ROWS = d.rows || [];
   SECTORS = d.sectors || [];
   document.getElementById('flowMeta').innerText = d.ok
-    ? (d.err ? 'Note: ' + d.err : `Nifty ${d.nifty>0?'+':''}${d.nifty}% • Auto-recorded ${d.at || '...'} IST`)
+    ? (d.err ? 'Note: ' + d.err : `Nifty ${d.nifty>0?'+':''}${d.nifty}% • Session ${d.session_date || ''} • Auto ${d.at || '...'} IST`)
     : 'Connect Fyers first';
   const sel = document.getElementById('flowSec');
   if(sel.options.length <= 1 && SECTORS.length){
@@ -1596,28 +1724,38 @@ function renderFlow(){
   const sec = document.getElementById('flowSec').value;
   const q = document.getElementById('flowSearch').value.trim().toUpperCase();
   let list = FLOW_ROWS.filter(x => (sec === 'ALL' || x.sector === sec) && (!q || x.sym.includes(q)));
-  if(f === 'sig') list = list.filter(x => x.sig);
-  list.sort((a,b) => f === 'dn' ? a.score - b.score : b.score - a.score);
+  if(f === 'sig'){
+    list = list.filter(x => x.sig);
+    list.sort((a,b) => (b.sig_at || '').localeCompare(a.sig_at || '') || b.score - a.score);
+  } else {
+    list.sort((a,b) => f === 'dn' ? a.score - b.score : b.score - a.score);
+  }
   const tb = document.getElementById('flowBody');
   if(!list.length){
-    tb.innerHTML = `<tr><td colspan="9" style="text-align:center;padding:20px;color:#64748b">No signals yet (needs ~5 min of live market data or switch filter to Strongest Up/Fall).</td></tr>`;
+    tb.innerHTML = `<tr><td colspan="9" style="text-align:center;padding:20px;color:#64748b">No signals yet for this session (resets at 8:00 AM on trading days).</td></tr>`;
     return;
   }
-  tb.innerHTML = list.slice(0, 50).map(x => `
+  tb.innerHTML = list.slice(0, 60).map(x => {
+    const moveHtml = (x.sig_move != null && x.sig_move !== 0)
+      ? ` <span class="${x.sig_move>=0?'pos':'neg'}">(${x.sig_move>0?'+':''}${x.sig_move}%)</span>` : '';
+    const trigHtml = x.sig_at
+      ? `<div style="font-size:10px;color:#475569;margin-top:2px">@ <b>${x.sig_at}</b> • &#8377;${x.sig_ltp}${moveHtml}</div>` : '';
+    return `
     <tr>
       <td>
         <a class="sym-link" href="https://in.tradingview.com/chart/?symbol=NSE%3A${encodeURIComponent(x.sym)}" target="_blank">${x.sym}</a>
-        <div style="font-size:10px;color:#64748b">${x.sector}${x.since ? ' • Since '+x.since : ''}</div>
+        <div style="font-size:10px;color:#64748b">${x.sector}</div>
       </td>
       <td><span class="score-box ${scCls(x.score)}">${x.score}</span></td>
-      <td>${x.sig ? `<span class="tag ${sigCls(x.sig)}" title="${x.why||''}">${x.sig}</span>` : '–'}</td>
+      <td>${x.sig ? `<span class="tag ${sigCls(x.sig)}" title="${x.why||''}">${x.sig}</span>${trigHtml}` : '–'}</td>
       <td style="font-weight:700" title="${x.why||''}">${x.checks != null ? x.checks+'/10' : '–'}</td>
       <td class="${(x.oi||0)>=0?'pos':'neg'}">${x.oi != null ? (x.oi>0?'+':'')+x.oi+'%' : '–'}</td>
       <td class="${(x.opt||0)>=0?'pos':'neg'}">${x.opt != null ? x.opt : '–'}</td>
       <td>${x.rvol != null ? x.rvol+'x' : '–'}</td>
       <td class="${x.v5>=0?'pos':'neg'}">${x.v5>0?'+':''}${x.v5}%</td>
       <td><strong>&#8377;${x.ltp}</strong> <span class="${x.chg>=0?'pos':'neg'}" style="font-size:11px">(${x.chg>0?'+':''}${x.chg}%)</span></td>
-    </tr>`).join('');
+    </tr>`;
+  }).join('');
 }
 
 function renderSectors(){
@@ -1781,13 +1919,13 @@ async function pollRev(){
   const r = await fetch('/api/reversals');
   const d = await r.json();
   document.getElementById('revMsg').innerText = d.msg;
-  if((d.bull && d.bull.length) || (d.bear && d.bear.length)){
+  if(d.mode !== 'IDLE'){
     const statusBadge = d.mode === 'LIVE'
       ? `<span class="tag t-warn blink">&#9889; LIVE (Forming 1D)</span>`
       : `<span class="tag t-up">&#128274; LOCKED (1D Close)</span>`;
     document.getElementById('revOut').innerHTML = [
-      ['bull', '🟢 Bottom Reversal Candidates (Buy)', d.bull_hr, d.bull],
-      ['bear', '🔴 Top Reversal Candidates (Sell)', d.bear_hr, d.bear]
+      ['bull', '🟢 Bottom Reversal (2-Day CE Sniper)', d.bull_hr, d.bull || []],
+      ['bear', '🔴 Top Reversal (2-Day PE Sniper)', d.bear_hr, d.bear || []]
     ].map(([k, title, hr, arr]) => `
       <div class="card">
         <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:6px;margin-bottom:4px">
@@ -1796,17 +1934,21 @@ async function pollRev(){
         </div>
         <div style="font-size:11.5px;color:#64748b;margin-bottom:10px">${hr || ''}</div>
         <div style="overflow-x:auto"><table>
-          <thead><tr><th>Stock (TV)</th><th>ML 1.5R Prob</th><th>Confluence</th><th>Futures OI</th><th>RVOL / CLV</th><th>LTP</th><th>Target (1.5x) / SL</th></tr></thead>
+          <thead><tr><th>Stock (TV)</th><th>Meta-ML %</th><th>Weekly</th><th>Confluence</th><th>Futures OI</th><th>RVOL / CLV</th><th>LTP</th><th>Target (1.2x) / SL</th></tr></thead>
           <tbody>${arr.length ? arr.map(x => `
             <tr>
-              <td><a class="sym-link" href="https://in.tradingview.com/chart/?symbol=NSE%3A${encodeURIComponent(x.sym)}" target="_blank">${x.sym}</a><div style="font-size:10px;color:#64748b">${x.sector}</div></td>
+              <td>
+                <a class="sym-link" href="https://in.tradingview.com/chart/?symbol=NSE%3A${encodeURIComponent(x.sym)}" target="_blank">${x.sym}</a>
+                <div style="font-size:10px;color:#64748b">${x.sector} • <b style="color:#0284c7">${x.sig_date || ''}</b></div>
+              </td>
               <td><span class="score-box ${k=='bull'?'s-up':'s-fall'}">${x.prob}%</span></td>
+              <td><span class="tag ${/BULL/.test(x.w_tag)?'t-up':'t-fall'}">${x.w_tag}</span></td>
               <td style="font-size:11px;font-weight:600">${x.tags}</td>
               <td><span class="tag ${/COVERING|UNWIND/.test(x.oi_tag)?'t-warn':/FRESH/.test(x.oi_tag)?'t-up':'t-mid'}">${x.oi_tag}</span> <span style="font-size:10.5px;color:#64748b">${x.oi!=null?(x.oi>0?'+':'')+x.oi+'%':''}</span></td>
               <td>${x.rvol}x | ${x.clv}%</td>
               <td><strong>&#8377;${x.ltp}</strong></td>
               <td style="font-size:11.5px"><span class="pos">&#8377;${x.tgt}</span> / <span class="neg">&#8377;${x.sl}</span></td>
-            </tr>`).join('') : `<tr><td colspan="7" style="text-align:center;padding:14px;color:#64748b">No high-probability reversal setups right now.</td></tr>`}
+            </tr>`).join('') : `<tr><td colspan="8" style="text-align:center;padding:14px;color:#64748b">No high-conviction absorption setups right now.</td></tr>`}
           </tbody>
         </table></div>
       </div>`).join('');
