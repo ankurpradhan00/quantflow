@@ -69,6 +69,10 @@ INTRA_ML = {
     "msg": "9:30-10:00 ML Sniper: Click 'Train 9:30 ML' (auto-trains 08:45 AM / EOD)",
     "up_hr": "", "dn_hr": "", "prev_ctx": {}
 }
+AI_BRIEF = {
+    "running": False, "text": "", "at": "", "model": "",
+    "msg": "Click 'Run Deep Analysis' for 6-tab confluence + live news brief."
+}
 FLOW_LOG = {"session_date": "", "items": {}}
 FLOW_LOG_LOCK = threading.Lock()
 LIVE_OHLC = {}
@@ -884,7 +888,6 @@ def radar_job():
         X = np.vstack([data[d][0] for d in train])
         Y = (np.concatenate([data[d][1] for d in train]) > 0).astype(int)
 
-        # Model 1: Logistic Regression
         mu, sd = X.mean(0), X.std(0) + 1e-9
         Z = np.c_[np.ones(len(X)), np.clip((X - mu) / sd, -4, 4)]
         w = np.zeros(Z.shape[1])
@@ -906,7 +909,6 @@ def radar_job():
         lr_score, hit, edge = eval_model(prob_lr)
         champ_name, prob = "Logistic", prob_lr
 
-        # Model 2: Gradient Boosting (Auto-Champion Battle on 40D Backtest)
         if HistGradientBoostingClassifier is not None:
             RADAR["msg"] = "Auto-Champion: Testing GBoost vs Logistic on 40D..."
             gb = HistGradientBoostingClassifier(
@@ -961,7 +963,7 @@ def radar_job():
     finally:
         RADAR["running"] = False
 
-# ---------- 4. 2-DAY OPTION REVERSAL SNIPER (META-ML + HARD ABSORPTION + WEEKLY SOFT FEATURES + DATE) ----------
+# ---------- 4. 2-DAY OPTION REVERSAL SNIPER ----------
 def rev_features_from_bars(bars, with_labels=True):
     a = np.array(bars, float)
     if len(a) < 65:
@@ -1002,26 +1004,11 @@ def rev_features_from_bars(bars, with_labels=True):
         bear_gate = (clv <= 0.45) and (bear_sw5 > 0 or bear_sw10 > 0 or stretch20 >= 0.6 or cl[i] >= eq20)
 
         f = [
-            stretch20,
-            (cl[i] - sma50) / atr,
-            (cl[i] - eq20) / atr,
-            (cl[i] - cl[i-3]) / atr,
-            (cl[i] - cl[i-5]) / atr,
-            clv,
-            math.log(max(rvol, 0.05)),
-            clv * math.log(max(rvol, 0.05)),
-            lw_ratio,
-            uw_ratio,
-            rng / atr,
-            bull_sw5,
-            bull_sw10,
-            bear_sw5,
-            bear_sw10,
-            float(cl[i] > o[i]),
-            w_mom,
-            w_trend_soft,
-            w_eq_dist,
-            w_pos60
+            stretch20, (cl[i] - sma50) / atr, (cl[i] - eq20) / atr,
+            (cl[i] - cl[i-3]) / atr, (cl[i] - cl[i-5]) / atr, clv,
+            math.log(max(rvol, 0.05)), clv * math.log(max(rvol, 0.05)),
+            lw_ratio, uw_ratio, rng / atr, bull_sw5, bull_sw10, bear_sw5, bear_sw10,
+            float(cl[i] > o[i]), w_mom, w_trend_soft, w_eq_dist, w_pos60
         ]
         yb = ys = None
         if with_labels:
@@ -1476,7 +1463,121 @@ def get_structure_detail(sym):
         "h3_pivots": p3h
     }
 
-# ---------- 6. MASTER AUTO-RECORDER (ALL TABS) ----------
+# ---------- 6. v7.8 DEEP-THINKING AI MARKET BRIEF (GEMINI 2.5 PRO / FLASH + LIVE SEARCH) ----------
+def build_ai_context():
+    td = today()
+    flow_rows = [merged(r) for r in S["flow"]] if S["flow"] else []
+    sigs = [x for x in flow_rows if x.get("sig")]
+    sigs.sort(key=lambda x: (x.get("ml_prob") or 0, abs(x["score"] - 50)), reverse=True)
+    top_flow = [{
+        "sym": x["sym"], "sec": x["sector"], "score": x["score"], "ml": x.get("ml_prob"),
+        "sig": x["sig"], "checks": x.get("checks"), "oi": x.get("oi"), "chg": x["chg"]
+    } for x in sigs[:8]]
+
+    sectors = build_sectors(flow_rows)
+    sec_ctx = {
+        "strong": [{"name": x["name"], "avg": x["avg"], "chg": x["avg_chg"], "adv_dec": f"{x['adv']}/{x['dec']}"} for x in sectors[:3]],
+        "weak": [{"name": x["name"], "avg": x["avg"], "chg": x["avg_chg"], "adv_dec": f"{x['adv']}/{x['dec']}"} for x in sectors[-3:]]
+    }
+
+    desk_ctx = {}
+    for idx_name in ("NIFTY", "BANKNIFTY"):
+        dc = DESK_CACHE.get((td, idx_name, ""))
+        if dc and dc.get("data"):
+            dd = dc["data"]
+            st = dd.get("stats", {})
+            desk_ctx[idx_name] = {
+                "verdict": dd.get("verdict"), "score": dd.get("score"),
+                "spot": st.get("Spot"), "pcr": st.get("PCR"), "vix": st.get("VIX"),
+                "call_wall": st.get("Call wall"), "put_wall": st.get("Put wall"),
+                "max_pain": st.get("Max pain"), "straddle_state": dd.get("straddle_state"),
+                "straddle_diff": dd.get("straddle_diff")
+            }
+
+    rev_ctx = {
+        "mode": REV.get("mode"),
+        "bull": [{"sym": x["sym"], "prob": x["prob"], "w": x["w_tag"], "oi": x["oi_tag"]} for x in (REV.get("bull") or [])[:3]],
+        "bear": [{"sym": x["sym"], "prob": x["prob"], "w": x["w_tag"], "oi": x["oi_tag"]} for x in (REV.get("bear") or [])[:3]]
+    }
+
+    rd = RADAR.get("data") or {}
+    radar_ctx = {
+        "bull": [{"sym": x["sym"], "prob": x["prob"], "votes": x["votes"]} for x in (rd.get("bull") or [])[:3]],
+        "bear": [{"sym": x["sym"], "prob": x["prob"], "votes": x["votes"]} for x in (rd.get("bear") or [])[:3]]
+    }
+
+    st_rows = STRUCT.get("rows") or []
+    struct_ctx = {
+        "bull_pb_discount": [x["sym"] for x in st_rows if x["trend"] == "BULLISH" and x["wave"] == "PULLBACK" and x["zone"] == "DISCOUNT"][:5],
+        "bear_pb_premium": [x["sym"] for x in st_rows if x["trend"] == "BEARISH" and x["wave"] == "PULLBACK" and x["zone"] == "PREMIUM"][:5]
+    }
+
+    return {
+        "timestamp_ist": now().strftime("%d %b %Y %H:%M IST"),
+        "nifty_chg_pct": S.get("nifty"),
+        "option_desk": desk_ctx,
+        "sectors": sec_ctx,
+        "intraday_ml_flow": top_flow,
+        "reversal_radar_2d": rev_ctx,
+        "next_day_radar": radar_ctx,
+        "weekly_structure": struct_ctx
+    }
+
+def ai_brief_job():
+    try:
+        api_key = os.environ.get("GEMINI_API_KEY", "").strip()
+        if not api_key:
+            AI_BRIEF["msg"] = "Set GEMINI_API_KEY in Render Environment Variables first!"
+            return
+        ctx = build_ai_context()
+        prompt = (
+            "You are an institutional NSE F&O & Index Options Quant Desk Strategist. "
+            "First, use Google Search to check today's latest Indian stock market cues (Gift Nifty, US/Asian cues, RBI/macro/sector catalysts, FII/DII flows). "
+            "Then deeply cross-analyze the live 6-tab QuantFlow data below—explicitly spotting CONFLUENCE and CONTRADICTIONS "
+            "(e.g., PCR bullish vs Straddle melting below VWAP, or sector weak vs stock ML bullish).\n\n"
+            f"LIVE 6-TAB DATA:\n{json.dumps(ctx)}\n\n"
+            "Write a sharp, actionable, no-fluff market brief in clear Indian English with these exact 5 bold headings:\n"
+            "**1. Global & News Impact:** (Today's real good/bad catalysts)\n"
+            "**2. Nifty & BankNifty Mood:** (Trending Day vs Option-Seller Chop + exact Call/Put Wall & Straddle VWAP levels)\n"
+            "**3. Sector Rotation:** (Strongest vs Weakest sectors & why)\n"
+            "**4. Top 2-3 High-Conviction Stocks:** (Best confluence across 9:30 ML, 10-Point Flow, Reversal & Weekly Structure)\n"
+            "**5. Trap / Risk Warning:** (Specific contradictions or traps to avoid today)\n"
+            "Keep it crisp (under 240 words). No disclaimers or generic gyaan."
+        )
+
+        body = {
+            "contents": [{"parts": [{"text": prompt}]}],
+            "tools": [{"google_search": {}}],
+            "generationConfig": {
+                "temperature": 0.4,
+                "thinkingConfig": {"thinkingBudget": 2048}
+            }
+        }
+
+        last_err = ""
+        for model_name in ("gemini-2.5-pro", "gemini-2.5-flash"):
+            AI_BRIEF["msg"] = f"Deep Thinking ({model_name}) across 6 tabs + live news..."
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={api_key}"
+            r = requests.post(url, json=body, timeout=55)
+            if r.status_code == 200:
+                j = r.json()
+                parts = j.get("candidates", [{}])[0].get("content", {}).get("parts", [])
+                txt = "\n".join(p.get("text", "") for p in parts if p.get("text") and not p.get("thought")).strip()
+                if txt:
+                    AI_BRIEF["text"] = txt
+                    AI_BRIEF["model"] = model_name
+                    AI_BRIEF["at"] = now().strftime("%H:%M:%S IST")
+                    AI_BRIEF["msg"] = f"Done • {model_name} (Deep Thinking + Live Search) • {AI_BRIEF['at']}"
+                    return
+            else:
+                last_err = f"{model_name}: {r.status_code} {r.text[:100]}"
+        AI_BRIEF["msg"] = f"AI Brief Failed: {last_err}"
+    except Exception as e:
+        AI_BRIEF["msg"] = f"AI Brief Error: {str(e)[:120]}"
+    finally:
+        AI_BRIEF["running"] = False
+
+# ---------- 7. MASTER AUTO-RECORDER (ALL TABS) ----------
 def master_poller():
     while True:
         try:
@@ -1557,6 +1658,13 @@ def callback():
         threading.Thread(target=scan, daemon=True).start()
         return redirect("/")
     return f"<h3>Fyers Token Error: {res}</h3><a href='/'>Go Back</a>"
+
+@app.route("/api/ai_brief", methods=["GET", "POST"])
+def api_ai_brief():
+    if request.method == "POST" and not AI_BRIEF["running"]:
+        AI_BRIEF.update(running=True, msg="Starting Deep Thinking across 6 tabs + live news...")
+        threading.Thread(target=ai_brief_job, daemon=True).start()
+    return jsonify(AI_BRIEF)
 
 @app.route("/api/flow")
 def api_flow():
@@ -1677,7 +1785,7 @@ HTML_PAGE = """<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>QuantFlow Master v7.7</title>
+<title>QuantFlow Master v7.8</title>
 <style>
   *{box-sizing:border-box;font-family:system-ui,-apple-system,sans-serif}
   body{margin:0;background:#f4f6f9;color:#111827}
@@ -1715,12 +1823,16 @@ HTML_PAGE = """<!DOCTYPE html>
   .atm-row{background:#fef9c3 !important;font-weight:800}
   .hw-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:8px;margin-bottom:12px}
   .hw-card{background:#fff;border:1px solid #e2e8f0;border-radius:10px;padding:8px 10px;display:flex;justify-content:space-between;align-items:center;gap:6px}
+  .ai-card{background:linear-gradient(135deg,#0f172a 0%,#1e1b4b 100%);color:#f8fafc;border-radius:12px;padding:14px;margin-bottom:12px;display:none}
+  .ai-body{font-size:13px;line-height:1.55;margin-top:10px;white-space:pre-wrap;color:#e2e8f0}
+  .ai-body strong{color:#38bdf8}
 </style>
 </head>
 <body>
 <header>
-  <div class="brand">Quant<span>Flow</span> v7.7 <span style="font-size:11px;color:#38bdf8;font-weight:600">AUTO-CHAMPION</span></div>
+  <div class="brand">Quant<span>Flow</span> v7.8 <span style="font-size:11px;color:#38bdf8;font-weight:600">DEEP AI</span></div>
   <div style="display:flex;gap:8px;align-items:center">
+    <button class="btn" style="background:#7c3aed;color:#fff;padding:5px 10px" onclick="toggleAiBrief()">&#129302; AI Brief</button>
     <span class="badge {{ 'ok' if connected else 'off' }}">{{ 'FYERS LIVE' if connected else 'NOT CONNECTED' }}</span>
     <button class="btn" style="padding:5px 9px" onclick="document.getElementById('loginBox').style.display='block'">Fyers Login</button>
   </div>
@@ -1736,6 +1848,21 @@ HTML_PAGE = """<!DOCTYPE html>
 </nav>
 
 <div class="wrap">
+  <!-- DEEP-THINKING AI MARKET BRIEF PANEL -->
+  <div id="aiBriefBox" class="ai-card">
+    <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px">
+      <div>
+        <strong style="font-size:15px;color:#fff">&#129504; Deep-Thinking AI Market Brief (6-Tab Confluence + Live News)</strong>
+        <div id="aiBriefMsg" style="font-size:11.5px;color:#93c5fd;margin-top:2px">Click 'Run Deep Analysis' to synthesize all 6 tabs + today's news.</div>
+      </div>
+      <div style="display:flex;gap:6px">
+        <button class="btn" style="background:#0284c7;color:#fff" onclick="runAiBrief()">&#9889; Run Deep Analysis</button>
+        <button class="btn" style="background:#334155;color:#fff" onclick="document.getElementById('aiBriefBox').style.display='none'">Close</button>
+      </div>
+    </div>
+    <div id="aiBriefBody" class="ai-body"></div>
+  </div>
+
   <div id="loginBox" class="card" style="display:{{ 'none' if connected else 'block' }}">
     <h3 style="margin:0 0 8px;font-size:15px">Connect Fyers API</h3>
     <form action="/save_keys" method="POST" style="display:flex;flex-wrap:wrap;gap:8px">
@@ -1870,6 +1997,30 @@ HTML_PAGE = """<!DOCTYPE html>
 
 <script>
 let FLOW_ROWS = [], SECTORS = [], STRUCT_ROWS = [], DESK_SUB = 'table', STRUCT_TREND = 'BULLISH', ACTIVE_TAB = 'flow';
+
+function toggleAiBrief(){
+  const box = document.getElementById('aiBriefBox');
+  const show = box.style.display !== 'block';
+  box.style.display = show ? 'block' : 'none';
+  if(show) pollAiBrief();
+}
+
+async function runAiBrief(){
+  document.getElementById('aiBriefBox').style.display = 'block';
+  await fetch('/api/ai_brief', {method:'POST'});
+  pollAiBrief();
+}
+
+async function pollAiBrief(){
+  const r = await fetch('/api/ai_brief');
+  const d = await r.json();
+  document.getElementById('aiBriefMsg').innerText = d.msg || '';
+  if(d.text){
+    const safe = d.text.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/\*\*(.*?)\*\*/g,'<strong>$1</strong>');
+    document.getElementById('aiBriefBody').innerHTML = safe;
+  }
+  if(d.running) setTimeout(pollAiBrief, 3000);
+}
 
 function switchTab(t, btn){
   ACTIVE_TAB = t;
