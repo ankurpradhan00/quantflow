@@ -41,10 +41,12 @@ SECTOR = {s: k for k, v in {
 WEIGHT = {"Buying": 0.5, "Writing": -1, "Covering": 1, "Exit": -0.5}
 
 S = {"flow": [], "err": "", "at": "", "fno": {}, "fno_date": "", "nifty": 0.0}
-RADAR = {"running": False, "msg": "Click 'Run ML Radar' to start", "data": None}
-STRUCT = {"running": False, "msg": "Click 'Scan Weekly Structure' to map all F&O stocks", "rows": [], "at": ""}
+RADAR = {"running": False, "msg": "Auto-runs at 3:35 PM IST (or click Run ML Radar)", "data": None}
+STRUCT = {"running": False, "msg": "Auto-runs at 3:35 PM IST (or click Scan Weekly Structure)", "rows": [], "at": ""}
 DAILY_CACHE = {}   # (today, sym) -> daily candles (shared by ML Radar & Market Structure)
 WEEKLY_MAP = {}    # sym -> weekly zigzag data for instant 1-click 3H diagram
+DESK_CACHE = {}    # (today, u, exp) -> {"ts": ..., "data": ...} for instant 1-click Option Desk
+EOD_DONE = {"date": ""}
 TICKS = defaultdict(lambda: deque(maxlen=25))
 OR, DESK, STRADDLE_CACHE, HW_CACHE = {}, defaultdict(lambda: deque(maxlen=200)), {}, {}
 PATH, CONF, HOT, SINCE, BASE15 = {}, {}, {}, {}, {}
@@ -244,7 +246,7 @@ def confirm(rows):
         return (flagged, time.time() - HOT.get(s, 0) < 900, bool(r["sig"]), abs(r["score"] - 50))
     picks = []
     for side in (True, False):
-        picks += sorted((r for r in rows if (r["score"] >= 50) == side), key=rank, reverse=True)[:6]
+        picks += sorted((r for r in rows if (r["score"] >= 50) == side), key=rank, reverse=True)[:5]
     for r in picks:
         try:
             evaluate(r, rows)
@@ -253,12 +255,12 @@ def confirm(rows):
             S["err"] = f"{r['sym']}: {e}"
     done = {r["sym"] for r in picks}
     rest = sorted(r["sym"] for r in rows if r["sym"] not in done)
-    for k in range(min(8, len(rest))):
+    for k in range(min(6, len(rest))):
         try:
             fut_oi(rest[(ROT[0] + k) % len(rest)])
         except Exception:
             pass
-    ROT[0] += 8
+    ROT[0] += 6
 
 def scan():
     syms = sorted(fno())
@@ -316,17 +318,6 @@ def scan():
         })
     S["flow"], S["at"], S["err"] = [merged(r) for r in out], t.strftime("%H:%M:%S"), ""
     confirm(out)
-
-def poller():
-    while True:
-        try:
-            t = now()
-            live = t.weekday() < 5 and "09:15" <= t.strftime("%H:%M") <= "15:30"
-            if connected() and (live or not S["flow"]):
-                scan()
-        except Exception as e:
-            S["err"] = str(e)[:120]
-        time.sleep(180)
 
 def build_sectors(rows):
     sec_map = defaultdict(list)
@@ -480,9 +471,9 @@ def desk(u, exp):
     cw = max(ks, key=lambda k: ch[k]["CE"].get("oi", 0))
     pw = max(ks, key=lambda k: ch[k]["PE"].get("oi", 0))
     pain = min(ks, key=lambda x: sum(ch[k]["CE"]["oi"] * max(0, x-k) + ch[k]["PE"]["oi"] * max(0, k-x) for k in ks))
-    return {
+    payload = {
         "expiries": d.get("expiryData", [])[:6], "rows": rows, "atm": atm,
-        "heavy": get_heavyweights(u),
+        "heavy": get_heavyweights(u), "at": now().strftime("%H:%M:%S IST"),
         "verdict": "Bullish pressure" if score > 0.25 else "Bearish pressure" if score < -0.25 else "Range / no edge",
         "score": round(score * 100),
         "straddle_chart": s_pts, "straddle_vwap": s_vwap, "straddle_diff": s_diff, "straddle_state": s_state,
@@ -495,6 +486,15 @@ def desk(u, exp):
         },
         "plan": f"Above {cw}: call writers under stress (up move can speed up). Below {pw}: fall can speed up. Between them: expect chop toward {pain}."
     }
+    DESK_CACHE[(today(), u, exp)] = {"ts": time.time(), "data": payload}
+    return payload
+
+def record_all_indices():
+    for idx_name in ("NIFTY", "BANKNIFTY", "FINNIFTY", "SENSEX"):
+        try:
+            desk(idx_name, "")
+        except Exception:
+            pass
 
 # ---------- 3. ML NEXT DAY RADAR (40-DAY BACKTEST) ----------
 def features(c):
@@ -867,6 +867,37 @@ def get_structure_detail(sym):
         "h3_pivots": p3h
     }
 
+# ---------- 5. MASTER AUTO-RECORDER (ALL TABS) ----------
+def master_poller():
+    while True:
+        try:
+            t = now()
+            hm = t.strftime("%H:%M")
+            is_wd = t.weekday() < 5
+            live = is_wd and "09:15" <= hm <= "15:30"
+
+            if connected():
+                # 1. Option Pressure Desk (Priority: all 4 indices recorded every 3 min)
+                if live or (today(), "NIFTY", "") not in DESK_CACHE:
+                    record_all_indices()
+
+                # 2. Intraday 10-Point Flow & Sector Matrix
+                if live or not S["flow"]:
+                    scan()
+
+                # 3. Auto EOD Job at 3:35 PM (ML Radar + Market Structure sharing cache)
+                if is_wd and hm >= "15:35" and EOD_DONE["date"] != today():
+                    EOD_DONE["date"] = today()
+                    if not RADAR["running"]:
+                        RADAR.update(running=True, msg="Auto EOD: Running ML Radar...")
+                        radar_job()
+                    if not STRUCT["running"]:
+                        STRUCT.update(running=True, msg="Auto EOD: Mapping Weekly Structure...")
+                        structure_job()
+        except Exception as e:
+            S["err"] = str(e)[:120]
+        time.sleep(180)
+
 # ---------- ROUTES ----------
 @app.route("/health")
 def health():
@@ -905,6 +936,7 @@ def callback():
         cfg["access_token"] = res["access_token"]
         cfg["token_date"] = today()
         save_config(cfg)
+        threading.Thread(target=record_all_indices, daemon=True).start()
         threading.Thread(target=scan, daemon=True).start()
         return redirect("/")
     return f"<h3>Fyers Token Error: {res}</h3><a href='/'>Go Back</a>"
@@ -922,9 +954,18 @@ def api_flow():
 def api_desk():
     if not connected():
         return jsonify(error="Fyers Login required")
+    u = request.args.get("u", "NIFTY").strip().upper()
+    exp = request.args.get("exp", "")
+    force = request.args.get("force") == "1"
+    ckey = (today(), u, exp)
+    cached = DESK_CACHE.get(ckey)
+    if not force and cached and time.time() - cached["ts"] < 150:
+        return jsonify(cached["data"])
     try:
-        return jsonify(desk(request.args.get("u", "NIFTY").strip().upper(), request.args.get("exp", "")))
+        return jsonify(desk(u, exp))
     except Exception as e:
+        if cached:
+            return jsonify(cached["data"])
         return jsonify(error=str(e)[:120])
 
 @app.route("/api/radar", methods=["GET", "POST"])
@@ -953,13 +994,13 @@ def api_structure_detail():
     except Exception as e:
         return jsonify(error=str(e)[:120])
 
-threading.Thread(target=poller, daemon=True).start()
+threading.Thread(target=master_poller, daemon=True).start()
 
 HTML_PAGE = """<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>QuantFlow Master v7.1</title>
+<title>QuantFlow Master v7.2 Auto</title>
 <style>
   *{box-sizing:border-box;font-family:system-ui,-apple-system,sans-serif}
   body{margin:0;background:#f4f6f9;color:#111827}
@@ -999,7 +1040,7 @@ HTML_PAGE = """<!DOCTYPE html>
 </head>
 <body>
 <header>
-  <div class="brand">Quant<span>Flow</span> v7.1</div>
+  <div class="brand">Quant<span>Flow</span> v7.2 <span style="font-size:11px;color:#38bdf8;font-weight:600">AUTO</span></div>
   <div style="display:flex;gap:8px;align-items:center">
     <span class="badge {{ 'ok' if connected else 'off' }}">{{ 'FYERS LIVE' if connected else 'NOT CONNECTED' }}</span>
     <button class="btn" style="padding:5px 9px" onclick="document.getElementById('loginBox').style.display='block'">Fyers Login</button>
@@ -1051,12 +1092,15 @@ HTML_PAGE = """<!DOCTYPE html>
   <div id="view-desk" class="view">
     <div class="card">
       <div class="controls">
-        <input id="deskSym" type="text" value="NIFTY" list="idxList" style="width:130px;font-weight:700">
-        <datalist id="idxList"><option value="NIFTY"><option value="BANKNIFTY"><option value="FINNIFTY"><option value="SENSEX"></datalist>
-        <select id="deskExp" onchange="fetchDesk(true)"><option value="">Nearest Expiry</option></select>
-        <button class="btn" style="background:#0284c7;color:#fff" onclick="fetchDesk(false)">Load Desk</button>
+        <button class="btn idx-btn active" onclick="pickIdx('NIFTY',this)">NIFTY</button>
+        <button class="btn idx-btn" onclick="pickIdx('BANKNIFTY',this)">BANKNIFTY</button>
+        <button class="btn idx-btn" onclick="pickIdx('FINNIFTY',this)">FINNIFTY</button>
+        <button class="btn idx-btn" onclick="pickIdx('SENSEX',this)">SENSEX</button>
+        <input id="deskSym" type="text" value="NIFTY" style="width:110px;font-weight:700" placeholder="Stock/Index">
+        <select id="deskExp" onchange="fetchDesk(true,false)"><option value="">Nearest Expiry</option></select>
+        <button class="btn" style="background:#0284c7;color:#fff" onclick="fetchDesk(false,true)">&#8635; Refresh</button>
       </div>
-      <div id="deskOut" style="color:#64748b;font-size:13px">Click "Load Desk" to analyze Index or any F&O Stock Option Chain...</div>
+      <div id="deskOut" style="color:#64748b;font-size:13px">Loading auto-recorded Option Pressure Desk...</div>
     </div>
   </div>
 
@@ -1064,10 +1108,10 @@ HTML_PAGE = """<!DOCTYPE html>
   <div id="view-radar" class="view">
     <div class="card">
       <div class="controls" style="margin-bottom:4px">
-        <strong style="font-size:15px">🔮 ML Next Day Radar (Logistic Regression + 40D Backtest)</strong>
+        <strong style="font-size:15px">🔮 ML Next Day Radar (Auto EOD 3:35 PM)</strong>
         <button class="btn" style="background:#0284c7;color:#fff;margin-left:auto" onclick="runRadar()">Run ML Radar</button>
       </div>
-      <div id="radarMsg" style="font-size:12px;color:#0284c7;font-weight:700">Ready. Click "Run ML Radar" after 3:15 PM.</div>
+      <div id="radarMsg" style="font-size:12px;color:#0284c7;font-weight:700">Auto-runs at 3:35 PM IST.</div>
     </div>
     <div id="radarOut"></div>
   </div>
@@ -1092,10 +1136,10 @@ HTML_PAGE = """<!DOCTYPE html>
   <div id="view-struct" class="view">
     <div class="card">
       <div class="controls" style="margin-bottom:6px">
-        <strong style="font-size:15px">📐 Market Structure (Exact Pine v6.0 W + 3H Engine)</strong>
+        <strong style="font-size:15px">📐 Market Structure (Auto EOD 3:35 PM)</strong>
         <button class="btn" style="background:#0284c7;color:#fff;margin-left:auto" onclick="runStruct()">Scan Weekly Structure</button>
       </div>
-      <div id="structMsg" style="font-size:11.5px;color:#0284c7;font-weight:700;margin-bottom:10px">Click "Scan Weekly Structure" to map all F&O stocks (shares cache with ML Radar).</div>
+      <div id="structMsg" style="font-size:11.5px;color:#0284c7;font-weight:700;margin-bottom:10px">Auto-runs at 3:35 PM IST (shares cache with ML Radar).</div>
       <div class="controls">
         <button class="btn bull active" onclick="setStructTrend('BULLISH',this)">🟢 Bullish (Weekly)</button>
         <button class="btn bear" onclick="setStructTrend('BEARISH',this)">🔴 Bearish (Weekly)</button>
@@ -1137,9 +1181,16 @@ function switchTab(t, btn){
   btn.classList.add('active');
   document.querySelectorAll('.view').forEach(v=>v.classList.remove('active'));
   document.getElementById('view-'+t).classList.add('active');
-  if(t === 'desk') fetchDesk(false);
+  if(t === 'desk') fetchDesk(false, false);
   if(t === 'radar') pollRadar();
   if(t === 'struct') pollStruct();
+}
+
+function pickIdx(sym, btn){
+  document.querySelectorAll('.idx-btn').forEach(b=>b.classList.remove('active'));
+  if(btn) btn.classList.add('active');
+  document.getElementById('deskSym').value = sym;
+  fetchDesk(false, false);
 }
 
 function setStructTrend(tr, btn){
@@ -1179,7 +1230,7 @@ async function fetchFlow(force){
   FLOW_ROWS = d.rows || [];
   SECTORS = d.sectors || [];
   document.getElementById('flowMeta').innerText = d.ok
-    ? (d.err ? 'Note: ' + d.err : `Nifty ${d.nifty>0?'+':''}${d.nifty}% • Updated ${d.at || '...'} IST (Auto: 3m)`)
+    ? (d.err ? 'Note: ' + d.err : `Nifty ${d.nifty>0?'+':''}${d.nifty}% • Auto-recorded ${d.at || '...'} IST`)
     : 'Connect Fyers first';
   const sel = document.getElementById('flowSec');
   if(sel.options.length <= 1 && SECTORS.length){
@@ -1282,12 +1333,12 @@ function buildStraddleSVG(pts, atm, state, diff){
     </svg>`;
 }
 
-async function fetchDesk(userExp){
+async function fetchDesk(userExp, force){
   const u = document.getElementById('deskSym').value.trim().toUpperCase() || 'NIFTY';
   const expSel = document.getElementById('deskExp');
   const exp = userExp ? expSel.value : '';
-  document.getElementById('deskOut').innerText = `Loading ${u} Option Pressure Desk, Heavyweights & Straddle VWAP...`;
-  const r = await fetch(`/api/desk?u=${encodeURIComponent(u)}&exp=${encodeURIComponent(exp)}`);
+  document.getElementById('deskOut').innerText = `Loading ${u} Option Pressure Desk...`;
+  const r = await fetch(`/api/desk?u=${encodeURIComponent(u)}&exp=${encodeURIComponent(exp)}${force?'&force=1':''}`);
   const d = await r.json();
   if(d.error){ document.getElementById('deskOut').innerText = d.error; return; }
   if(!userExp && d.expiries){
@@ -1320,6 +1371,7 @@ async function fetchDesk(userExp){
     <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-bottom:4px">
       <h3 class="${vCls}" style="margin:0">${d.verdict} (Score: ${d.score})</h3>
       <span class="tag ${sBadgeCls}">Straddle: ${d.straddle_state} (${d.straddle_diff>0?'+':''}${d.straddle_diff}%)</span>
+      <span style="font-size:11px;color:#64748b;margin-left:auto">Auto-recorded: ${d.at || ''}</span>
     </div>
     <p style="font-size:12.5px;color:#334155;margin:0 0 10px">${d.plan}</p>
     ${hwHtml}
