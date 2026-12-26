@@ -64,6 +64,11 @@ REV = {
     "mode": "IDLE", "at": "", "bull": [], "bear": [], "bull_hr": "", "bear_hr": ""
 }
 REV_MODEL = {"date": "", "bull_clf": None, "bear_clf": None, "bull_hr": "", "bear_hr": ""}
+INTRA_ML = {
+    "running": False, "date": "", "up_clf": None, "dn_clf": None,
+    "msg": "9:30-10:00 ML Sniper: Click 'Train 9:30 ML' (auto-trains 08:45 AM / EOD)",
+    "up_hr": "", "dn_hr": "", "prev_ctx": {}
+}
 FLOW_LOG = {"session_date": "", "items": {}}
 FLOW_LOG_LOCK = threading.Lock()
 LIVE_OHLC = {}
@@ -275,7 +280,165 @@ def act(o):
     add, up = o.get("oich", 0) > 0, o.get("ltpch", 0) > 0
     return ("Buying" if up else "Writing") if add else ("Covering" if up else "Exit")
 
-# ---------- 1. INTRADAY FLOW + 10-POINT CONFIRMATION + PERSISTENT LOG ----------
+# ---------- 1A. 9:30-10:00 AM INTRADAY ML SNIPER ----------
+def train_intraday_ml():
+    try:
+        if HistGradientBoostingClassifier is None:
+            raise Exception("scikit-learn not installed")
+        syms = sorted(fno())
+        by_day = defaultdict(list)
+        prev_ctx = {}
+        td = today()
+        for n, s in enumerate(syms):
+            INTRA_ML["msg"] = f"9:30 ML: Reading 35D 15m history {n+1}/{len(syms)} ({s})"
+            try:
+                raw = candles(f"NSE:{s}-EQ", 35, res="15")
+                if len(raw) < 120:
+                    continue
+                days_map = defaultdict(list)
+                for bar in raw:
+                    d_str = datetime.fromtimestamp(bar[0], IST).strftime("%Y-%m-%d")
+                    days_map[d_str].append(bar)
+                d_keys = sorted(days_map.keys())
+                # Save latest completed day context for live 9:30 scoring
+                comp_days = [d for d in d_keys if d != td and len(days_map[d]) >= 4]
+                if len(comp_days) >= 6:
+                    last_d = days_map[comp_days[-1]]
+                    pdh = max(x[2] for x in last_d)
+                    pdl = min(x[3] for x in last_d)
+                    pdc = float(last_d[-1][4])
+                    prev_rng = max(pdh - pdl, pdc * 0.002)
+                    rngs = [max(x[2] for x in days_map[dk]) - min(x[3] for x in days_map[dk]) for dk in comp_days[-10:]]
+                    v30s = [sum(x[5] for x in days_map[dk][:2]) for dk in comp_days[-10:]]
+                    prev_ctx[s] = {
+                        "pdh": pdh, "pdl": pdl, "pdc": pdc, "prev_rng": prev_rng,
+                        "avg_rng": max(float(np.mean(rngs)), pdc * 0.002),
+                        "avg_v30": max(float(np.mean(v30s)), 1.0)
+                    }
+                # Build training samples (9:15-9:45 AM -> rest of day +-1.5% before VWAP/OR SL)
+                for idx_d in range(10, len(comp_days)):
+                    dk = comp_days[idx_d]
+                    bars = days_map[dk]
+                    if len(bars) < 6:
+                        continue
+                    prev_bars = days_map[comp_days[idx_d - 1]]
+                    pdh = max(x[2] for x in prev_bars)
+                    pdl = min(x[3] for x in prev_bars)
+                    pdc = float(prev_bars[-1][4])
+                    prev_rng = max(pdh - pdl, pdc * 0.002)
+                    avg_rng = max(float(np.mean([
+                        max(x[2] for x in days_map[comp_days[j]]) - min(x[3] for x in days_map[comp_days[j]])
+                        for j in range(idx_d - 10, idx_d)
+                    ])), pdc * 0.002)
+                    avg_v30 = max(float(np.mean([
+                        sum(x[5] for x in days_map[comp_days[j]][:2])
+                        for j in range(idx_d - 10, idx_d)
+                    ])), 1.0)
+
+                    b30 = bars[:2]
+                    op = float(b30[0][1])
+                    hi30 = max(x[2] for x in b30)
+                    lo30 = min(x[3] for x in b30)
+                    cl30 = float(b30[-1][4])
+                    v30 = float(sum(x[5] for x in b30))
+                    rng30 = max(hi30 - lo30, op * 0.001)
+                    vwap30 = sum(((x[2]+x[3]+x[4])/3.0)*max(x[5],1) for x in b30) / max(sum(max(x[5],1) for x in b30), 1)
+
+                    f = [
+                        (op - pdc) / max(pdc, 1.0),
+                        (cl30 - op) / max(op, 1.0),
+                        (cl30 - lo30) / rng30,
+                        abs(cl30 - op) / rng30,
+                        float(cl30 > pdh),
+                        float(cl30 < pdl),
+                        (cl30 - pdh) / prev_rng,
+                        (cl30 - pdl) / prev_rng,
+                        math.log((v30 + 1.0) / (avg_v30 + 1.0)),
+                        prev_rng / avg_rng,
+                        (cl30 - vwap30) / rng30
+                    ]
+                    rest = bars[2:]
+                    up_tgt, up_sl = cl30 * 1.015, min(lo30, vwap30)
+                    dn_tgt, dn_sl = cl30 * 0.985, max(hi30, vwap30)
+                    y_up = 0
+                    for rb in rest:
+                        if rb[3] <= up_sl:
+                            y_up = 0; break
+                        if rb[2] >= up_tgt:
+                            y_up = 1; break
+                    y_dn = 0
+                    for rb in rest:
+                        if rb[2] >= dn_sl:
+                            y_dn = 0; break
+                        if rb[3] <= dn_tgt:
+                            y_dn = 1; break
+                    by_day[dk].append((f, y_up, y_dn))
+            except Exception:
+                pass
+
+        d_sorted = sorted(by_day.keys())
+        if len(d_sorted) < 12:
+            raise Exception("Insufficient 15m history for 9:30 ML")
+        tr_days, te_days = d_sorted[:-8], d_sorted[-8:]
+        X_tr = np.array([r[0] for d in tr_days for r in by_day[d]], float)
+        yu_tr = np.array([r[1] for d in tr_days for r in by_day[d]], int)
+        yd_tr = np.array([r[2] for d in tr_days for r in by_day[d]], int)
+
+        INTRA_ML["msg"] = "Training 9:30-10:00 Gradient Boosted Sniper..."
+        up_clf = HistGradientBoostingClassifier(max_iter=60, max_depth=4, learning_rate=0.07, min_samples_leaf=20, random_state=42)
+        dn_clf = HistGradientBoostingClassifier(max_iter=60, max_depth=4, learning_rate=0.07, min_samples_leaf=20, random_state=42)
+        up_clf.fit(X_tr, yu_tr)
+        dn_clf.fit(X_tr, yd_tr)
+
+        u_hits, d_hits = [], []
+        for d in te_days:
+            Xt = np.array([r[0] for r in by_day[d]], float)
+            yut = np.array([r[1] for r in by_day[d]], int)
+            ydt = np.array([r[2] for r in by_day[d]], int)
+            pu = up_clf.predict_proba(Xt)[:, 1]
+            pd_ = dn_clf.predict_proba(Xt)[:, 1]
+            for j in np.argsort(pu)[-3:]:
+                if pu[j] >= 0.45: u_hits.append(yut[j])
+            for j in np.argsort(pd_)[-3:]:
+                if pd_[j] >= 0.45: d_hits.append(ydt[j])
+
+        INTRA_ML["up_clf"] = up_clf
+        INTRA_ML["dn_clf"] = dn_clf
+        INTRA_ML["prev_ctx"] = prev_ctx
+        INTRA_ML["date"] = today()
+        INTRA_ML["up_hr"] = f"Up {100*np.mean(u_hits):.0f}% ({len(u_hits)})" if u_hits else "Up calibrating"
+        INTRA_ML["dn_hr"] = f"Fall {100*np.mean(d_hits):.0f}% ({len(d_hits)})" if d_hits else "Fall calibrating"
+        INTRA_ML["msg"] = f"9:30 ML Ready ({len(prev_ctx)} stocks) • 8D Backtest (+1.5%): {INTRA_ML['up_hr']} | {INTRA_ML['dn_hr']}"
+    except Exception as e:
+        INTRA_ML["msg"] = f"9:30 ML Error: {str(e)[:110]}"
+    finally:
+        INTRA_ML["running"] = False
+
+def score_intraday_ml(sym, op, hi, lo, lp, vol, atp, mins):
+    if INTRA_ML["up_clf"] is None or sym not in INTRA_ML["prev_ctx"]:
+        return None, None
+    ctx = INTRA_ML["prev_ctx"][sym]
+    rng = max(hi - lo, op * 0.001)
+    # Normalize current volume to 30-min equivalent during early session
+    vol_30_est = vol * (30.0 / max(min(mins, 30), 1)) if mins < 30 else vol * (30.0 / max(mins, 30))
+    f = np.array([[
+        (op - ctx["pdc"]) / max(ctx["pdc"], 1.0),
+        (lp - op) / max(op, 1.0),
+        (lp - lo) / rng,
+        abs(lp - op) / rng,
+        float(lp > ctx["pdh"]),
+        float(lp < ctx["pdl"]),
+        (lp - ctx["pdh"]) / ctx["prev_rng"],
+        (lp - ctx["pdl"]) / ctx["prev_rng"],
+        math.log((vol_30_est + 1.0) / (ctx["avg_v30"] + 1.0)),
+        ctx["prev_rng"] / ctx["avg_rng"],
+        (lp - atp) / rng
+    ]], float)
+    pu = float(INTRA_ML["up_clf"].predict_proba(f)[0, 1])
+    pd_ = float(INTRA_ML["dn_clf"].predict_proba(f)[0, 1])
+    return round(pu * 100, 1), round(pd_ * 100, 1)
+
+# ---------- 1B. INTRADAY FLOW + 10-POINT CONFIRMATION + PERSISTENT LOG ----------
 def path_stats(s, h, above):
     n, a = PATH.get((today(), s), (0, 0))
     n, a = n + 1, a + above
@@ -289,7 +452,11 @@ def merged(r):
     c = CONF.get(r["sym"])
     if c and time.time() - c["ts"] <= 360:
         v = dict(c["view"])
-        v["sig"] = v["sig"] or res["sig"]
+        # Upgrade to ML + FLOW SNIPER if both ML and 10-point checks align
+        if res.get("ml_prob") and res["ml_prob"] >= 55 and (v.get("checks") or 0) >= 6:
+            v["sig"] = "ML + FLOW SNIPER " + ("UP" if res.get("ml_dir") == 1 else "FALL")
+        else:
+            v["sig"] = v["sig"] or res["sig"]
         res.update(v)
     logged = FLOW_LOG["items"].get(r["sym"])
     if logged:
@@ -364,7 +531,10 @@ def evaluate(r, rows):
         "Options": d * bias >= 0.15,
     }
     n, sig = sum(checks.values()), r["sig"]
-    if all(checks[k] for k in ("VWAP", "ORB", "Fresh OI", "Options")) and n >= 7:
+    if r.get("ml_prob") and r["ml_prob"] >= 55 and n >= 6:
+        sig = "ML + FLOW SNIPER " + ("UP" if r.get("ml_dir") == 1 else "FALL")
+        SINCE.setdefault((today(), s, d), now().strftime("%H:%M"))
+    elif all(checks[k] for k in ("VWAP", "ORB", "Fresh OI", "Options")) and n >= 7:
         sig = "ONE-WAY " + ("UP" if d == 1 else "FALL")
         SINCE.setdefault((today(), s, d), now().strftime("%H:%M"))
     elif d * r["chg"] > 0 and oi <= -0.5 and n >= 4:
@@ -389,7 +559,8 @@ def confirm(rows):
     def rank(r):
         s = r["sym"]
         flagged = (today(), s, 1) in SINCE or (today(), s, -1) in SINCE
-        return (flagged, time.time() - HOT.get(s, 0) < 900, bool(r["sig"]), abs(r["score"] - 50))
+        ml_hot = (r.get("ml_prob") or 0) >= 55
+        return (flagged, ml_hot, time.time() - HOT.get(s, 0) < 900, bool(r["sig"]), abs(r["score"] - 50))
     picks = []
     for side in (True, False):
         picks += sorted((r for r in rows if (r["score"] >= 50) == side), key=rank, reverse=True)[:5]
@@ -450,8 +621,20 @@ def scan():
                + 10 * math.copysign(clamp((surge - 1) / 2, 0, 1), v5))
         score = round(clamp(50 + raw * 50 / 75, 1, 99))
         hold = sum(x[3] for x in h) / max(len(h), 1)
+
+        # 9:30-10:00 Intraday ML Scoring
+        ml_up, ml_dn = score_intraday_ml(s, op, hi, lo, lp, vol, atp, mins)
+        ml_prob, ml_dir = None, 0
+        if ml_up is not None and ml_dn is not None:
+            if ml_up >= ml_dn:
+                ml_prob, ml_dir = ml_up, 1
+            else:
+                ml_prob, ml_dir = ml_dn, -1
+
         sig = ""
-        if score >= 78 and eff > 0.55 and hold >= 0.85:
+        if ml_prob is not None and ml_prob >= 55:
+            sig = "ML EARLY UP" if ml_dir == 1 else "ML EARLY FALL"
+        elif score >= 78 and eff > 0.55 and hold >= 0.85:
             sig = "EARLY RISE"
         elif score <= 22 and eff < -0.55 and hold <= 0.15:
             sig = "EARLY FALL"
@@ -459,8 +642,10 @@ def scan():
             sig = "EARLY RISE"
         elif v5 <= -0.3 and surge >= 1.8 and lp < atp and rs < -0.2 and abs(chg) < 3:
             sig = "EARLY FALL"
+
         row_obj = {
             "sym": s, "sector": SECTOR.get(s, "OTHER"), "score": score, "sig": sig,
+            "ml_prob": ml_prob, "ml_dir": ml_dir,
             "ltp": round(lp, 2), "chg": round(chg, 2), "v5": round(v5, 2), "surge": round(surge, 1),
             "atp": atp, "vol": vol, "eff": eff, "rs": round(rs, 2), **path_stats(s, h, lp > atp)
         }
@@ -1286,6 +1471,10 @@ def master_poller():
             live = is_td and "09:15" <= hm <= "15:30"
 
             if connected():
+                # Auto-train 9:30 ML Sniper at 08:45 AM on trading days
+                if is_td and "08:45" <= hm < "09:15" and INTRA_ML["date"] != today() and not INTRA_ML["running"]:
+                    INTRA_ML["running"] = True
+                    train_intraday_ml()
                 if live or (today(), "NIFTY", "") not in DESK_CACHE:
                     record_all_indices()
                 if live or not S["flow"]:
@@ -1304,6 +1493,9 @@ def master_poller():
                     if not REV["running"]:
                         REV.update(running=True, msg="Auto EOD: Locking 1D Reversal Signals...")
                         rev_scan_job(force_retrain=False, lock_eod=True)
+                    if not INTRA_ML["running"]:
+                        INTRA_ML.update(running=True, msg="Auto EOD: Training 9:30 ML for tomorrow...")
+                        train_intraday_ml()
         except Exception as e:
             S["err"] = str(e)[:120]
         time.sleep(180)
@@ -1373,8 +1565,16 @@ def api_flow():
     return jsonify(
         ok=connected(), rows=rows, sectors=build_sectors(rows),
         at=S["at"], session_date=FLOW_LOG.get("session_date", ""),
-        nifty=S["nifty"], err=S["err"]
+        nifty=S["nifty"], err=S["err"],
+        ml_msg=INTRA_ML["msg"], ml_running=INTRA_ML["running"]
     )
+
+@app.route("/api/train_intra_ml", methods=["POST"])
+def api_train_intra_ml():
+    if connected() and not INTRA_ML["running"]:
+        INTRA_ML.update(running=True, msg="Starting 9:30-10:00 Intraday ML Training...")
+        threading.Thread(target=train_intraday_ml, daemon=True).start()
+    return jsonify(running=INTRA_ML["running"], msg=INTRA_ML["msg"])
 
 @app.route("/api/desk")
 def api_desk():
@@ -1462,7 +1662,7 @@ HTML_PAGE = """<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>QuantFlow Master v7.6</title>
+<title>QuantFlow Master v7.7</title>
 <style>
   *{box-sizing:border-box;font-family:system-ui,-apple-system,sans-serif}
   body{margin:0;background:#f4f6f9;color:#111827}
@@ -1489,7 +1689,7 @@ HTML_PAGE = """<!DOCTYPE html>
   .score-box{display:inline-block;min-width:30px;text-align:center;padding:3px 6px;border-radius:6px;font-weight:800;color:#fff}
   .s-fall{background:#dc2626}.s-weak{background:#f97316}.s-mid{background:#64748b}.s-strong{background:#22c55e}.s-up{background:#15803d}
   .tag{font-size:10px;font-weight:800;padding:3px 7px;border-radius:99px;display:inline-block}
-  .t-fall{background:#fee2e2;color:#b91c1c}.t-up{background:#dcfce7;color:#15803d}.t-mid{background:#f1f5f9;color:#475569}.t-warn{background:#fef3c7;color:#92400e}
+  .t-fall{background:#fee2e2;color:#b91c1c}.t-up{background:#dcfce7;color:#15803d}.t-mid{background:#f1f5f9;color:#475569}.t-warn{background:#fef3c7;color:#92400e}.t-ml{background:#dbeafe;color:#1d4ed8}
   .blink{animation:pulse 1.4s infinite}
   @keyframes pulse{0%{opacity:1}50%{opacity:.45}100%{opacity:1}}
   .pos{color:#15803d;font-weight:700}.neg{color:#dc2626;font-weight:700}
@@ -1504,7 +1704,7 @@ HTML_PAGE = """<!DOCTYPE html>
 </head>
 <body>
 <header>
-  <div class="brand">Quant<span>Flow</span> v7.6 <span style="font-size:11px;color:#38bdf8;font-weight:600">FLOW LOG</span></div>
+  <div class="brand">Quant<span>Flow</span> v7.7 <span style="font-size:11px;color:#38bdf8;font-weight:600">9:30 ML SNIPER</span></div>
   <div style="display:flex;gap:8px;align-items:center">
     <span class="badge {{ 'ok' if connected else 'off' }}">{{ 'FYERS LIVE' if connected else 'NOT CONNECTED' }}</span>
     <button class="btn" style="padding:5px 9px" onclick="document.getElementById('loginBox').style.display='block'">Fyers Login</button>
@@ -1530,24 +1730,27 @@ HTML_PAGE = """<!DOCTYPE html>
     </form>
   </div>
 
-  <!-- TAB 1: INTRADAY 10-POINT FLOW -->
+  <!-- TAB 1: INTRADAY 10-POINT FLOW + 9:30 ML SNIPER -->
   <div id="view-flow" class="view active">
     <div class="card">
       <div class="controls">
         <select id="flowFilter" onchange="renderFlow()">
           <option value="sig">Confirmed &amp; Early Signals (All Day Log)</option>
+          <option value="ml">⚡ 9:30-10:00 ML Sniper (Top Prob)</option>
           <option value="up">Strongest Up (Score &darr;)</option>
           <option value="dn">Strongest Fall (Score &uarr;)</option>
         </select>
         <select id="flowSec" onchange="renderFlow()"><option value="ALL">All Sectors</option></select>
         <input type="text" id="flowSearch" placeholder="Search stock..." oninput="renderFlow()" style="width:125px">
         <button class="btn" style="background:#0284c7;color:#fff" onclick="fetchFlow(true)">&#8635; Scan Now</button>
+        <button class="btn" style="background:#7c3aed;color:#fff" onclick="trainIntraML()">&#129504; Train 9:30 ML</button>
         <span id="flowMeta" style="font-size:11px;color:#64748b;margin-left:auto">Loading...</span>
       </div>
+      <div id="intraMlMsg" style="font-size:11.5px;color:#7c3aed;font-weight:700;margin-bottom:8px">9:30-10:00 ML Sniper: Initializing...</div>
       <div style="overflow-x:auto">
         <table>
-          <thead><tr><th>Stock (TV)</th><th>Score</th><th>Signal &amp; Trigger Time</th><th>Checks</th><th>Fut OI %</th><th>Opt Bias</th><th>RVOL</th><th>5m %</th><th>LTP / Day%</th></tr></thead>
-          <tbody id="flowBody"><tr><td colspan="9" style="text-align:center;padding:20px;color:#64748b">Waiting for live scan...</td></tr></tbody>
+          <thead><tr><th>Stock (TV)</th><th>Score</th><th>ML %</th><th>Signal &amp; Trigger Time</th><th>Checks</th><th>Fut OI %</th><th>Opt Bias</th><th>RVOL</th><th>5m %</th><th>LTP / Day%</th></tr></thead>
+          <tbody id="flowBody"><tr><td colspan="10" style="text-align:center;padding:20px;color:#64748b">Waiting for live scan...</td></tr></tbody>
         </table>
       </div>
     </div>
@@ -1701,7 +1904,14 @@ function jumpSector(sec){
 
 const fmt = n => n == null ? '–' : n.toLocaleString('en-IN');
 const scCls = s => s<=22?'s-fall':s<=38?'s-weak':s>=78?'s-up':s>=62?'s-strong':'s-mid';
-const sigCls = s => !s?'t-mid':/BROKEN|COVERING|UNWIND/.test(s)?'t-warn':/UP|RISE/.test(s)?'t-up':'t-fall';
+const sigCls = s => !s?'t-mid':/SNIPER/.test(s)?'t-ml':/BROKEN|COVERING|UNWIND/.test(s)?'t-warn':/UP|RISE/.test(s)?'t-up':'t-fall';
+
+async function trainIntraML(){
+  const r = await fetch('/api/train_intra_ml', {method:'POST'});
+  const d = await r.json();
+  document.getElementById('intraMlMsg').innerText = d.msg;
+  if(d.running) setTimeout(() => fetchFlow(false), 5000);
+}
 
 async function fetchFlow(force){
   const r = await fetch('/api/flow' + (force ? '?now=1' : ''));
@@ -1711,6 +1921,8 @@ async function fetchFlow(force){
   document.getElementById('flowMeta').innerText = d.ok
     ? (d.err ? 'Note: ' + d.err : `Nifty ${d.nifty>0?'+':''}${d.nifty}% • Session ${d.session_date || ''} • Auto ${d.at || '...'} IST`)
     : 'Connect Fyers first';
+  if(d.ml_msg) document.getElementById('intraMlMsg').innerText = d.ml_msg;
+  if(d.ml_running) setTimeout(() => fetchFlow(false), 5000);
   const sel = document.getElementById('flowSec');
   if(sel.options.length <= 1 && SECTORS.length){
     SECTORS.forEach(s => { const o = document.createElement('option'); o.value = s.name; o.text = s.name; sel.add(o); });
@@ -1726,13 +1938,16 @@ function renderFlow(){
   let list = FLOW_ROWS.filter(x => (sec === 'ALL' || x.sector === sec) && (!q || x.sym.includes(q)));
   if(f === 'sig'){
     list = list.filter(x => x.sig);
-    list.sort((a,b) => (b.sig_at || '').localeCompare(a.sig_at || '') || b.score - a.score);
+    list.sort((a,b) => (b.sig_at || '').localeCompare(a.sig_at || '') || (b.ml_prob || 0) - (a.ml_prob || 0));
+  } else if(f === 'ml'){
+    list = list.filter(x => x.ml_prob != null);
+    list.sort((a,b) => (b.ml_prob || 0) - (a.ml_prob || 0));
   } else {
     list.sort((a,b) => f === 'dn' ? a.score - b.score : b.score - a.score);
   }
   const tb = document.getElementById('flowBody');
   if(!list.length){
-    tb.innerHTML = `<tr><td colspan="9" style="text-align:center;padding:20px;color:#64748b">No signals yet for this session (resets at 8:00 AM on trading days).</td></tr>`;
+    tb.innerHTML = `<tr><td colspan="10" style="text-align:center;padding:20px;color:#64748b">No signals yet for this filter (click 'Train 9:30 ML' for ML probabilities).</td></tr>`;
     return;
   }
   tb.innerHTML = list.slice(0, 60).map(x => {
@@ -1740,6 +1955,8 @@ function renderFlow(){
       ? ` <span class="${x.sig_move>=0?'pos':'neg'}">(${x.sig_move>0?'+':''}${x.sig_move}%)</span>` : '';
     const trigHtml = x.sig_at
       ? `<div style="font-size:10px;color:#475569;margin-top:2px">@ <b>${x.sig_at}</b> • &#8377;${x.sig_ltp}${moveHtml}</div>` : '';
+    const mlHtml = x.ml_prob != null
+      ? `<span class="tag ${x.ml_prob>=55?(x.ml_dir==1?'t-up':'t-fall'):'t-mid'}">${x.ml_dir==1?'&#9650;':'&#9660;'} ${x.ml_prob}%</span>` : '–';
     return `
     <tr>
       <td>
@@ -1747,6 +1964,7 @@ function renderFlow(){
         <div style="font-size:10px;color:#64748b">${x.sector}</div>
       </td>
       <td><span class="score-box ${scCls(x.score)}">${x.score}</span></td>
+      <td>${mlHtml}</td>
       <td>${x.sig ? `<span class="tag ${sigCls(x.sig)}" title="${x.why||''}">${x.sig}</span>${trigHtml}` : '–'}</td>
       <td style="font-weight:700" title="${x.why||''}">${x.checks != null ? x.checks+'/10' : '–'}</td>
       <td class="${(x.oi||0)>=0?'pos':'neg'}">${x.oi != null ? (x.oi>0?'+':'')+x.oi+'%' : '–'}</td>
