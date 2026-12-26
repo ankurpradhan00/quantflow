@@ -10,6 +10,11 @@ try:
 except Exception:
     data_ws = None
 
+try:
+    from sklearn.ensemble import HistGradientBoostingClassifier
+except Exception:
+    HistGradientBoostingClassifier = None
+
 app = Flask(__name__)
 CONFIG_FILE = "fyers_config.json"
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -19,7 +24,7 @@ UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like 
 INDEX = {
     "NIFTY": "NSE:NIFTY50-INDEX",
     "BANKNIFTY": "NSE:NIFTYBANK-INDEX",
-    "FINNIFTY": "NSE:FINNIFTY-INDEX",
+    "FINNIFTY": "NSE:NIFTYBANK-INDEX" if False else "NSE:FINNIFTY-INDEX",
     "SENSEX": "BSE:SENSEX-INDEX"
 }
 
@@ -48,9 +53,15 @@ WEIGHT = {"Buying": 0.5, "Writing": -1, "Covering": 1, "Exit": -0.5}
 S = {"flow": [], "err": "", "at": "", "fno": {}, "fno_date": "", "nifty": 0.0}
 RADAR = {"running": False, "msg": "Auto-runs at 3:35 PM IST (or click Run ML Radar)", "data": None}
 STRUCT = {"running": False, "msg": "Auto-runs at 3:35 PM IST (or click Scan Weekly Structure)", "rows": [], "at": ""}
-DAILY_CACHE = {}   # (today, sym) -> daily candles (shared by ML Radar & Market Structure)
-WEEKLY_MAP = {}    # sym -> weekly zigzag data for instant 1-click 3H diagram
-DESK_CACHE = {}    # (today, u, exp) -> {"ts": ..., "data": ...} for instant 1-click Option Desk
+REV = {
+    "running": False, "msg": "Auto-trains & scans LIVE 1D reversals (Locks at 3:35 PM IST)",
+    "mode": "IDLE", "at": "", "bull": [], "bear": [], "bull_hr": "", "bear_hr": ""
+}
+REV_MODEL = {"date": "", "bull_clf": None, "bear_clf": None, "bull_hr": "", "bear_hr": ""}
+LIVE_OHLC = {}     # sym -> (o, h, l, lp, vol, chg) updated by scan() for live 1D candle
+DAILY_CACHE = {}   # (today, sym) -> daily candles
+WEEKLY_MAP = {}    # sym -> weekly zigzag data
+DESK_CACHE = {}    # (today, u, exp) -> {"ts": ..., "data": ...}
 EOD_DONE = {"date": ""}
 TICKS = defaultdict(lambda: deque(maxlen=25))
 OR, DESK, STRADDLE_CACHE, HW_CACHE = {}, defaultdict(lambda: deque(maxlen=200)), {}, {}
@@ -345,6 +356,7 @@ def scan():
             continue
         op, hi, lo, atp = [float(v.get(k) or lp) for k in ("open_price", "high_price", "low_price", "atp")]
         vol, chg = float(v.get("volume", 0) or 0), float(v.get("chp", 0) or 0)
+        LIVE_OHLC[s] = (op, hi, lo, lp, vol, chg)
         h = TICKS[s]
         if h and time.strftime("%j", time.localtime(h[-1][0])) != time.strftime("%j"):
             h.clear()
@@ -673,7 +685,223 @@ def radar_job():
     finally:
         RADAR["running"] = False
 
-# ---------- 4. MARKET STRUCTURE (EXACT PINE v6.0 W + 3H ENGINE) ----------
+# ---------- 4. ADVANCED ML REVERSAL RADAR (1D TRIPLE-BARRIER 1.5R + LIVE BLINKING) ----------
+def rev_features_from_bars(bars, with_labels=True):
+    a = np.array(bars, float)
+    if len(a) < 55:
+        return []
+    ts, o, h, l, cl, v = a[:, :6].T
+    tr = np.maximum(h[1:], cl[:-1]) - np.minimum(l[1:], cl[:-1])
+    out = []
+    end_i = len(cl) - 4 if with_labels else len(cl)
+    start_i = 50 if with_labels else len(cl) - 1
+    for i in range(start_i, end_i):
+        atr = float(tr[i-14:i].mean()) or 1.0
+        rng = float(h[i] - l[i]) or 0.05
+        clv = (cl[i] - l[i]) / rng
+        avg_v = float(v[i-20:i].mean()) + 1.0
+        rvol = float(v[i] + 1.0) / avg_v
+        sma20 = float(cl[i-20:i].mean())
+        sma50 = float(cl[i-50:i].mean())
+        lo5, hi5 = float(l[i-5:i].min()), float(h[i-5:i].max())
+        lo10, hi10 = float(l[i-10:i].min()), float(h[i-10:i].max())
+        lo20, hi20 = float(l[i-20:i].min()), float(h[i-20:i].max())
+        eq20 = (hi20 + lo20) * 0.5
+        lw_ratio = (min(o[i], cl[i]) - l[i]) / rng
+        uw_ratio = (h[i] - max(o[i], cl[i])) / rng
+        bull_sw5 = float(l[i] < lo5 and cl[i] > lo5)
+        bull_sw10 = float(l[i] < lo10 and cl[i] > lo10)
+        bear_sw5 = float(h[i] > hi5 and cl[i] < hi5)
+        bear_sw10 = float(h[i] > hi10 and cl[i] < hi10)
+        f = [
+            (cl[i] - sma20) / atr,
+            (cl[i] - sma50) / atr,
+            (cl[i] - eq20) / atr,
+            (cl[i] - cl[i-3]) / atr,
+            (cl[i] - cl[i-5]) / atr,
+            clv,
+            math.log(max(rvol, 0.05)),
+            clv * math.log(max(rvol, 0.05)),
+            lw_ratio,
+            uw_ratio,
+            rng / atr,
+            bull_sw5,
+            bull_sw10,
+            bear_sw5,
+            bear_sw10,
+            float(cl[i] > o[i])
+        ]
+        yb = ys = None
+        if with_labels:
+            b_tgt, b_sl = cl[i] + 1.5 * atr, cl[i] - 1.0 * atr
+            s_tgt, s_sl = cl[i] - 1.5 * atr, cl[i] + 1.0 * atr
+            yb = 0
+            for k in range(1, 5):
+                if l[i+k] <= b_sl:
+                    yb = 0; break
+                if h[i+k] >= b_tgt:
+                    yb = 1; break
+            ys = 0
+            for k in range(1, 5):
+                if h[i+k] >= s_sl:
+                    ys = 0; break
+                if l[i+k] <= s_tgt:
+                    ys = 1; break
+        meta = {
+            "atr": round(atr, 2), "clv": round(clv * 100), "rvol": round(rvol, 2),
+            "stretch": round((cl[i] - sma20) / atr, 2),
+            "bull_sw": bool(bull_sw5 or bull_sw10), "bear_sw": bool(bear_sw5 or bear_sw10),
+            "in_disc": cl[i] <= eq20, "in_prem": cl[i] >= eq20,
+            "close": round(float(cl[i]), 2), "high": round(float(h[i]), 2), "low": round(float(l[i]), 2)
+        }
+        out.append((int(ts[i]), f, yb, ys, meta))
+    return out
+
+def train_reversal_model():
+    if HistGradientBoostingClassifier is None:
+        raise Exception("scikit-learn not installed yet")
+    syms = sorted(fno())
+    by_day = defaultdict(list)
+    for n, s in enumerate(syms):
+        REV["msg"] = f"Loading 1D history for ML Reversal: {n+1}/{len(syms)} ({s})"
+        try:
+            c = get_daily_cached(s)
+            if len(c) >= 65:
+                for ts, f, yb, ys, _ in rev_features_from_bars(c, with_labels=True):
+                    by_day[ts].append((f, yb, ys))
+        except Exception:
+            pass
+    days = sorted(by_day.keys())
+    if len(days) < 60:
+        raise Exception("Not enough historical days to train Reversal ML")
+    train_days, test_days = days[:-40], days[-40:]
+    X_tr = np.array([r[0] for d in train_days for r in by_day[d]], float)
+    yb_tr = np.array([r[1] for d in train_days for r in by_day[d]], int)
+    ys_tr = np.array([r[2] for d in train_days for r in by_day[d]], int)
+
+    REV["msg"] = "Training Gradient Boosted Trees (Triple-Barrier 1.5R)..."
+    bull_clf = HistGradientBoostingClassifier(max_iter=60, max_depth=4, learning_rate=0.08, min_samples_leaf=30, random_state=42)
+    bear_clf = HistGradientBoostingClassifier(max_iter=60, max_depth=4, learning_rate=0.08, min_samples_leaf=30, random_state=42)
+    bull_clf.fit(X_tr, yb_tr)
+    bear_clf.fit(X_tr, ys_tr)
+
+    # 40-day walk-forward hit rate at 1.5R
+    b_hits, s_hits = [], []
+    for d in test_days:
+        Xt = np.array([r[0] for r in by_day[d]], float)
+        ybt = np.array([r[1] for r in by_day[d]], int)
+        yst = np.array([r[2] for r in by_day[d]], int)
+        pb = bull_clf.predict_proba(Xt)[:, 1]
+        ps = bear_clf.predict_proba(Xt)[:, 1]
+        for j in np.argsort(pb)[-3:]:
+            if pb[j] >= 0.45:
+                b_hits.append(ybt[j])
+        for j in np.argsort(ps)[-3:]:
+            if ps[j] >= 0.45:
+                s_hits.append(yst[j])
+
+    REV_MODEL["date"] = today()
+    REV_MODEL["bull_clf"] = bull_clf
+    REV_MODEL["bear_clf"] = bear_clf
+    REV_MODEL["bull_hr"] = f"40D Backtest (1.5R): {100*np.mean(b_hits):.0f}% Hit Rate ({len(b_hits)} setups)" if b_hits else "40D Backtest: calibrating"
+    REV_MODEL["bear_hr"] = f"40D Backtest (1.5R): {100*np.mean(s_hits):.0f}% Hit Rate ({len(s_hits)} setups)" if s_hits else "40D Backtest: calibrating"
+
+def rev_scan_job(force_retrain=False, lock_eod=False):
+    try:
+        if force_retrain or REV_MODEL["date"] != today() or REV_MODEL["bull_clf"] is None:
+            train_reversal_model()
+
+        t = now()
+        hm = t.strftime("%H:%M")
+        is_live = (t.weekday() < 5) and ("09:15" <= hm < "15:30") and (not lock_eod)
+        mode_lbl = "LIVE" if is_live else "LOCKED"
+
+        syms = sorted(fno())
+        bull_cands, bear_cands = [], []
+        X_list, meta_list = [], []
+        for s in syms:
+            c = DAILY_CACHE.get((today(), s))
+            if not c or len(c) < 55:
+                continue
+            bars = list(c)
+            if is_live and s in LIVE_OHLC:
+                op, hi, lo, lp, vol, _ = LIVE_OHLC[s]
+                last_dt = datetime.fromtimestamp(bars[-1][0], IST).strftime("%Y-%m-%d")
+                live_bar = [int(time.time()), op, hi, lo, lp, vol]
+                if last_dt == today():
+                    bars[-1] = live_bar
+                else:
+                    bars.append(live_bar)
+            feat_rows = rev_features_from_bars(bars, with_labels=False)
+            if feat_rows:
+                _, f, _, _, meta = feat_rows[-1]
+                X_list.append(f)
+                meta_list.append((s, meta))
+
+        if X_list:
+            Xm = np.array(X_list, float)
+            pb = REV_MODEL["bull_clf"].predict_proba(Xm)[:, 1]
+            ps = REV_MODEL["bear_clf"].predict_proba(Xm)[:, 1]
+            for idx_i, (s, m) in enumerate(meta_list):
+                p_bull, p_bear = float(pb[idx_i]), float(ps[idx_i])
+                # Bullish Reversal Confluence
+                if p_bull >= 0.42 and (m["in_disc"] or m["stretch"] <= -0.8 or m["bull_sw"]):
+                    tags = []
+                    if m["bull_sw"]: tags.append("Liq Sweep")
+                    if m["clv"] >= 60 and m["rvol"] >= 1.1: tags.append("Absorption")
+                    if m["stretch"] <= -1.2: tags.append("Oversold Stretch")
+                    if m["in_disc"]: tags.append("Discount")
+                    bull_cands.append({
+                        "sym": s, "sector": SECTOR.get(s, "OTHER"), "prob": round(p_bull * 100, 1),
+                        "ltp": m["close"], "tgt": round(m["close"] + 1.5 * m["atr"], 2),
+                        "sl": round(m["close"] - 1.0 * m["atr"], 2),
+                        "rvol": m["rvol"], "clv": m["clv"], "tags": ", ".join(tags) or "ML Bottom",
+                        "oi": None, "oi_tag": "–", "rank": p_bull + 0.03 * len(tags)
+                    })
+                # Bearish Reversal Confluence
+                if p_bear >= 0.42 and (m["in_prem"] or m["stretch"] >= 0.8 or m["bear_sw"]):
+                    tags = []
+                    if m["bear_sw"]: tags.append("Liq Sweep")
+                    if m["clv"] <= 40 and m["rvol"] >= 1.1: tags.append("Distribution")
+                    if m["stretch"] >= 1.2: tags.append("Overbought Stretch")
+                    if m["in_prem"]: tags.append("Premium")
+                    bear_cands.append({
+                        "sym": s, "sector": SECTOR.get(s, "OTHER"), "prob": round(p_bear * 100, 1),
+                        "ltp": m["close"], "tgt": round(m["close"] - 1.5 * m["atr"], 2),
+                        "sl": round(m["close"] + 1.0 * m["atr"], 2),
+                        "rvol": m["rvol"], "clv": m["clv"], "tags": ", ".join(tags) or "ML Top",
+                        "oi": None, "oi_tag": "–", "rank": p_bear + 0.03 * len(tags)
+                    })
+
+        bull_top = sorted(bull_cands, key=lambda x: x["rank"], reverse=True)[:8]
+        bear_top = sorted(bear_cands, key=lambda x: x["rank"], reverse=True)[:8]
+
+        # Attach Futures OI confirmation for top candidates
+        for side_lbl, arr in (("BULL", bull_top), ("BEAR", bear_top)):
+            for item in arr:
+                try:
+                    oi_val, _ = fut_oi(item["sym"])
+                    item["oi"] = round(oi_val, 2)
+                    if side_lbl == "BULL":
+                        item["oi_tag"] = "SHORT COVERING" if oi_val <= -0.5 else ("FRESH LONGS" if oi_val >= 0.5 else "NEUTRAL")
+                    else:
+                        item["oi_tag"] = "LONG UNWINDING" if oi_val <= -0.5 else ("FRESH SHORTS" if oi_val >= 0.5 else "NEUTRAL")
+                except Exception:
+                    pass
+
+        REV["bull"] = bull_top
+        REV["bear"] = bear_top
+        REV["bull_hr"] = REV_MODEL["bull_hr"]
+        REV["bear_hr"] = REV_MODEL["bear_hr"]
+        REV["mode"] = mode_lbl
+        REV["at"] = now().strftime("%H:%M:%S IST")
+        REV["msg"] = f"{'⚡ LIVE 1D Forming Candle (Blinking)' if is_live else '🔒 EOD 1D Close LOCKED'} • Updated {REV['at']}"
+    except Exception as e:
+        REV["msg"] = f"Failed: {str(e)[:120]}"
+    finally:
+        REV["running"] = False
+
+# ---------- 5. MARKET STRUCTURE (EXACT PINE v6.0 W + 3H ENGINE) ----------
 def resample_weekly(daily):
     weeks = {}
     for ts, o, h, l, cl, v in daily:
@@ -934,7 +1162,7 @@ def get_structure_detail(sym):
         "h3_pivots": p3h
     }
 
-# ---------- 5. MASTER AUTO-RECORDER (ALL TABS) ----------
+# ---------- 6. MASTER AUTO-RECORDER (ALL TABS) ----------
 def master_poller():
     while True:
         try:
@@ -948,6 +1176,11 @@ def master_poller():
                     record_all_indices()
                 if live or not S["flow"]:
                     scan()
+                # Live blinking 1D Reversal update during market hours (if model already trained today)
+                if live and REV_MODEL["date"] == today() and not REV["running"]:
+                    REV["running"] = True
+                    rev_scan_job(force_retrain=False, lock_eod=False)
+                # Auto EOD Job at 3:35 PM (ML Radar + Market Structure + Lock Reversal Radar)
                 if is_wd and hm >= "15:35" and EOD_DONE["date"] != today():
                     EOD_DONE["date"] = today()
                     if not RADAR["running"]:
@@ -956,6 +1189,9 @@ def master_poller():
                     if not STRUCT["running"]:
                         STRUCT.update(running=True, msg="Auto EOD: Mapping Weekly Structure...")
                         structure_job()
+                    if not REV["running"]:
+                        REV.update(running=True, msg="Auto EOD: Locking 1D Reversal Signals...")
+                        rev_scan_job(force_retrain=False, lock_eod=True)
         except Exception as e:
             S["err"] = str(e)[:120]
         time.sleep(180)
@@ -1065,6 +1301,14 @@ def api_radar():
         threading.Thread(target=radar_job, daemon=True).start()
     return jsonify(RADAR)
 
+@app.route("/api/reversals", methods=["GET", "POST"])
+def api_reversals():
+    if request.method == "POST" and connected() and not REV["running"]:
+        retrain = request.args.get("retrain") == "1"
+        REV.update(running=True, msg="Starting Advanced 1D ML Reversal Engine...")
+        threading.Thread(target=rev_scan_job, args=(retrain, False), daemon=True).start()
+    return jsonify(REV)
+
 @app.route("/api/structure", methods=["GET", "POST"])
 def api_structure():
     if request.method == "POST" and connected() and not STRUCT["running"]:
@@ -1090,7 +1334,7 @@ HTML_PAGE = """<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>QuantFlow Master v7.3 Live</title>
+<title>QuantFlow Master v7.4</title>
 <style>
   *{box-sizing:border-box;font-family:system-ui,-apple-system,sans-serif}
   body{margin:0;background:#f4f6f9;color:#111827}
@@ -1099,7 +1343,7 @@ HTML_PAGE = """<!DOCTYPE html>
   .badge{font-size:11px;padding:4px 9px;border-radius:99px;font-weight:700}
   .ok{background:#16a34a;color:#fff}.off{background:#dc2626;color:#fff}
   nav{background:#fff;border-bottom:1px solid #e2e8f0;display:flex;gap:6px;padding:8px 10px;position:sticky;top:44px;z-index:15;overflow-x:auto;justify-content:flex-start}
-  @media(min-width:860px){nav{justify-content:center}}
+  @media(min-width:960px){nav{justify-content:center}}
   .tab-btn{border:none;background:#f1f5f9;color:#334155;padding:8px 12px;border-radius:8px;font-weight:700;font-size:12.5px;cursor:pointer;white-space:nowrap}
   .tab-btn.active{background:#0284c7;color:#fff}
   .wrap{max-width:1180px;margin:0 auto;padding:12px}
@@ -1118,6 +1362,8 @@ HTML_PAGE = """<!DOCTYPE html>
   .s-fall{background:#dc2626}.s-weak{background:#f97316}.s-mid{background:#64748b}.s-strong{background:#22c55e}.s-up{background:#15803d}
   .tag{font-size:10px;font-weight:800;padding:3px 7px;border-radius:99px;display:inline-block}
   .t-fall{background:#fee2e2;color:#b91c1c}.t-up{background:#dcfce7;color:#15803d}.t-mid{background:#f1f5f9;color:#475569}.t-warn{background:#fef3c7;color:#92400e}
+  .blink{animation:pulse 1.4s infinite}
+  @keyframes pulse{0%{opacity:1}50%{opacity:.45}100%{opacity:1}}
   .pos{color:#15803d;font-weight:700}.neg{color:#dc2626;font-weight:700}
   .sym-link{color:#0f172a;text-decoration:none;font-weight:800}.sym-link:hover{color:#0284c7;text-decoration:underline}
   .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px;margin-bottom:12px}
@@ -1130,7 +1376,7 @@ HTML_PAGE = """<!DOCTYPE html>
 </head>
 <body>
 <header>
-  <div class="brand">Quant<span>Flow</span> v7.3 <span style="font-size:11px;color:#38bdf8;font-weight:600">WS LIVE</span></div>
+  <div class="brand">Quant<span>Flow</span> v7.4 <span style="font-size:11px;color:#38bdf8;font-weight:600">ML + WS</span></div>
   <div style="display:flex;gap:8px;align-items:center">
     <span class="badge {{ 'ok' if connected else 'off' }}">{{ 'FYERS LIVE' if connected else 'NOT CONNECTED' }}</span>
     <button class="btn" style="padding:5px 9px" onclick="document.getElementById('loginBox').style.display='block'">Fyers Login</button>
@@ -1140,6 +1386,7 @@ HTML_PAGE = """<!DOCTYPE html>
 <nav>
   <button class="tab-btn active" onclick="switchTab('flow',this)">🔥 Intraday 10-Point Flow</button>
   <button class="tab-btn" onclick="switchTab('desk',this)">📊 Option Pressure Desk</button>
+  <button class="tab-btn" onclick="switchTab('rev',this)">🔄 Reversal Radar</button>
   <button class="tab-btn" onclick="switchTab('radar',this)">🔮 ML Next Day Radar</button>
   <button class="tab-btn" onclick="switchTab('sector',this)">🧭 Sector Matrix</button>
   <button class="tab-btn" onclick="switchTab('struct',this)">📐 Market Structure</button>
@@ -1194,7 +1441,19 @@ HTML_PAGE = """<!DOCTYPE html>
     </div>
   </div>
 
-  <!-- TAB 3: ML NEXT DAY RADAR -->
+  <!-- TAB 3: ADVANCED 1D ML REVERSAL RADAR -->
+  <div id="view-rev" class="view">
+    <div class="card">
+      <div class="controls" style="margin-bottom:4px">
+        <strong style="font-size:15px">🔄 Reversal Radar (1D Gradient Boosted ML + 1.5R Triple-Barrier + OI)</strong>
+        <button class="btn" style="background:#0284c7;color:#fff;margin-left:auto" onclick="runRev(false)">&#9889; Scan 1D Reversals</button>
+      </div>
+      <div id="revMsg" style="font-size:12px;color:#0284c7;font-weight:700">Live market-e forming 1D candle blink korbe; 3:35 PM close-e LOCK hoye jabe.</div>
+    </div>
+    <div id="revOut"></div>
+  </div>
+
+  <!-- TAB 4: ML NEXT DAY RADAR -->
   <div id="view-radar" class="view">
     <div class="card">
       <div class="controls" style="margin-bottom:4px">
@@ -1206,7 +1465,7 @@ HTML_PAGE = """<!DOCTYPE html>
     <div id="radarOut"></div>
   </div>
 
-  <!-- TAB 4: SECTOR MATRIX -->
+  <!-- TAB 5: SECTOR MATRIX -->
   <div id="view-sector" class="view">
     <div class="card">
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
@@ -1222,7 +1481,7 @@ HTML_PAGE = """<!DOCTYPE html>
     </div>
   </div>
 
-  <!-- TAB 5: MARKET STRUCTURE (WEEKLY + 3H ZIGZAG) -->
+  <!-- TAB 6: MARKET STRUCTURE (WEEKLY + 3H ZIGZAG) -->
   <div id="view-struct" class="view">
     <div class="card">
       <div class="controls" style="margin-bottom:6px">
@@ -1273,6 +1532,7 @@ function switchTab(t, btn){
   document.querySelectorAll('.view').forEach(v=>v.classList.remove('active'));
   document.getElementById('view-'+t).classList.add('active');
   if(t === 'desk') fetchDesk(false, false);
+  if(t === 'rev') pollRev();
   if(t === 'radar') pollRadar();
   if(t === 'struct') pollStruct();
 }
@@ -1481,7 +1741,6 @@ async function fetchDesk(userExp, force){
     <div id="deskChartBox" style="display:${DESK_SUB==='chart'?'block':'none'}">${chartHtml}</div>`;
 }
 
-// 1.5-second live tick updater (reads server WebSocket RAM, 0 REST calls)
 async function pollDeskTicks(){
   if(ACTIVE_TAB !== 'desk') return;
   const spotEl = document.getElementById('statSpot');
@@ -1510,6 +1769,49 @@ async function pollDeskTicks(){
       wsEl.innerText = d.ws ? `⚡ WS LIVE • ${d.at}` : `Auto: ${d.at}`;
     }
   }catch(e){}
+}
+
+// ---------- REVERSAL RADAR JS ----------
+async function runRev(retrain){
+  await fetch('/api/reversals' + (retrain ? '?retrain=1' : ''), {method:'POST'});
+  pollRev();
+}
+
+async function pollRev(){
+  const r = await fetch('/api/reversals');
+  const d = await r.json();
+  document.getElementById('revMsg').innerText = d.msg;
+  if((d.bull && d.bull.length) || (d.bear && d.bear.length)){
+    const statusBadge = d.mode === 'LIVE'
+      ? `<span class="tag t-warn blink">&#9889; LIVE (Forming 1D)</span>`
+      : `<span class="tag t-up">&#128274; LOCKED (1D Close)</span>`;
+    document.getElementById('revOut').innerHTML = [
+      ['bull', '🟢 Bottom Reversal Candidates (Buy)', d.bull_hr, d.bull],
+      ['bear', '🔴 Top Reversal Candidates (Sell)', d.bear_hr, d.bear]
+    ].map(([k, title, hr, arr]) => `
+      <div class="card">
+        <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:6px;margin-bottom:4px">
+          <h3 class="${k=='bull'?'pos':'neg'}" style="margin:0">${title}</h3>
+          ${statusBadge}
+        </div>
+        <div style="font-size:11.5px;color:#64748b;margin-bottom:10px">${hr || ''}</div>
+        <div style="overflow-x:auto"><table>
+          <thead><tr><th>Stock (TV)</th><th>ML 1.5R Prob</th><th>Confluence</th><th>Futures OI</th><th>RVOL / CLV</th><th>LTP</th><th>Target (1.5x) / SL</th></tr></thead>
+          <tbody>${arr.length ? arr.map(x => `
+            <tr>
+              <td><a class="sym-link" href="https://in.tradingview.com/chart/?symbol=NSE%3A${encodeURIComponent(x.sym)}" target="_blank">${x.sym}</a><div style="font-size:10px;color:#64748b">${x.sector}</div></td>
+              <td><span class="score-box ${k=='bull'?'s-up':'s-fall'}">${x.prob}%</span></td>
+              <td style="font-size:11px;font-weight:600">${x.tags}</td>
+              <td><span class="tag ${/COVERING|UNWIND/.test(x.oi_tag)?'t-warn':/FRESH/.test(x.oi_tag)?'t-up':'t-mid'}">${x.oi_tag}</span> <span style="font-size:10.5px;color:#64748b">${x.oi!=null?(x.oi>0?'+':'')+x.oi+'%':''}</span></td>
+              <td>${x.rvol}x | ${x.clv}%</td>
+              <td><strong>&#8377;${x.ltp}</strong></td>
+              <td style="font-size:11.5px"><span class="pos">&#8377;${x.tgt}</span> / <span class="neg">&#8377;${x.sl}</span></td>
+            </tr>`).join('') : `<tr><td colspan="7" style="text-align:center;padding:14px;color:#64748b">No high-probability reversal setups right now.</td></tr>`}
+          </tbody>
+        </table></div>
+      </div>`).join('');
+  }
+  if(d.running) setTimeout(pollRev, 4000);
 }
 
 async function runRadar(){
