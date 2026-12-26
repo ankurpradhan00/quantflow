@@ -794,10 +794,10 @@ def train_reversal_model():
         pb = bull_clf.predict_proba(Xt)[:, 1]
         ps = bear_clf.predict_proba(Xt)[:, 1]
         for j in np.argsort(pb)[-3:]:
-            if pb[j] >= 0.45:
+            if pb[j] >= 0.28:
                 b_hits.append(ybt[j])
         for j in np.argsort(ps)[-3:]:
-            if ps[j] >= 0.45:
+            if ps[j] >= 0.28:
                 s_hits.append(yst[j])
 
     REV_MODEL["date"] = today()
@@ -845,7 +845,7 @@ def rev_scan_job(force_retrain=False, lock_eod=False):
             for idx_i, (s, m) in enumerate(meta_list):
                 p_bull, p_bear = float(pb[idx_i]), float(ps[idx_i])
                 # Bullish Reversal Confluence
-                if p_bull >= 0.42 and (m["in_disc"] or m["stretch"] <= -0.8 or m["bull_sw"]):
+                if p_bull >= 0.25 and (m["in_disc"] or m["stretch"] <= -0.8 or m["bull_sw"]):
                     tags = []
                     if m["bull_sw"]: tags.append("Liq Sweep")
                     if m["clv"] >= 60 and m["rvol"] >= 1.1: tags.append("Absorption")
@@ -859,7 +859,7 @@ def rev_scan_job(force_retrain=False, lock_eod=False):
                         "oi": None, "oi_tag": "–", "rank": p_bull + 0.03 * len(tags)
                     })
                 # Bearish Reversal Confluence
-                if p_bear >= 0.42 and (m["in_prem"] or m["stretch"] >= 0.8 or m["bear_sw"]):
+                if p_bear >= 0.25 and (m["in_prem"] or m["stretch"] >= 0.8 or m["bear_sw"]):
                     tags = []
                     if m["bear_sw"]: tags.append("Liq Sweep")
                     if m["clv"] <= 40 and m["rvol"] >= 1.1: tags.append("Distribution")
