@@ -606,7 +606,7 @@ def radar_job():
     finally:
         RADAR["running"] = False
 
-# ---------- 4. MARKET STRUCTURE (WEEKLY ZIGZAG + 3H ZIGZAG) ----------
+# ---------- 4. MARKET STRUCTURE (EXACT PINE v6.0 W + 3H ENGINE) ----------
 def resample_weekly(daily):
     weeks = {}
     for ts, o, h, l, cl, v in daily:
@@ -622,89 +622,204 @@ def resample_weekly(daily):
             w[5] += float(v)
     return [weeks[k] for k in sorted(weeks.keys())]
 
-def calc_zigzag(bars, mult=1.25):
-    if len(bars) < 6:
-        return []
-    trs = [bars[0][2] - bars[0][3]]
-    for i in range(1, len(bars)):
-        trs.append(max(bars[i][2] - bars[i][3], abs(bars[i][2] - bars[i-1][4]), abs(bars[i][3] - bars[i-1][4])))
-    atr = sum(trs[-14:]) / min(len(trs), 14)
-    thresh = max(atr * mult, bars[-1][4] * 0.015)
-
+def run_weekly_pine(w_bars, use_close=True):
+    if len(w_bars) < 4:
+        return None
+    w_trend = w_dir = 0
+    w_bos = False
+    w_ext = w_ref = w_last_piv = w_prev_h = w_prev_l = None
+    w_ext_ts = w_ext_blk = w_last_piv_ts = None
+    run_start_p = run_end_p = None
+    run_dir = 0
     pivots = []
-    trend = 0
-    ext_i, ext_p = 0, bars[0][4]
-    for i in range(1, len(bars)):
-        hi, lo = bars[i][2], bars[i][3]
-        if trend == 0:
-            if hi - bars[0][3] >= thresh:
-                pivots.append({"i": 0, "ts": int(bars[0][0]), "p": round(bars[0][3], 2), "t": "L"})
-                trend, ext_i, ext_p = 1, i, hi
-            elif bars[0][2] - lo >= thresh:
-                pivots.append({"i": 0, "ts": int(bars[0][0]), "p": round(bars[0][2], 2), "t": "H"})
-                trend, ext_i, ext_p = -1, i, lo
-        elif trend == 1:
-            if hi >= ext_p:
-                ext_i, ext_p = i, hi
-            elif ext_p - lo >= thresh:
-                pivots.append({"i": ext_i, "ts": int(bars[ext_i][0]), "p": round(ext_p, 2), "t": "H"})
-                trend, ext_i, ext_p = -1, i, lo
-        else:
-            if lo <= ext_p:
-                ext_i, ext_p = i, lo
-            elif hi - ext_p >= thresh:
-                pivots.append({"i": ext_i, "ts": int(bars[ext_i][0]), "p": round(ext_p, 2), "t": "L"})
-                trend, ext_i, ext_p = 1, i, hi
 
-    if trend != 0:
-        pivots.append({"i": ext_i, "ts": int(bars[ext_i][0]), "p": round(ext_p, 2), "t": "H" if trend == 1 else "L"})
-    return pivots
+    for blk, (ts, o, h, l, c, _) in enumerate(w_bars[:-1]):
+        if w_dir == 0:
+            w_trend = 1 if c >= o else -1
+            w_dir = w_trend
+            w_bos = True
+            w_last_piv = l if w_dir == 1 else h
+            w_last_piv_ts = ts
+            w_prev_l, w_prev_h = l, h
+            w_ext = h if w_dir == 1 else l
+            w_ext_ts, w_ext_blk = ts, blk
+            w_ref = l if w_dir == 1 else h
+            run_start_p, run_end_p, run_dir = w_last_piv, w_ext, w_dir
+            pivots.append({"ts": w_last_piv_ts, "p": round(w_last_piv, 2), "t": "L" if w_dir == 1 else "H"})
+        elif w_dir == 1:
+            if h > w_ext:
+                w_ext, w_ext_ts, w_ext_blk, w_ref = h, ts, blk, l
+            if w_prev_h is not None and c > w_prev_h:
+                if w_trend == -1:
+                    w_trend = 1
+                w_bos = True
+            bear_choch = (w_trend == 1 and not w_bos and c < w_last_piv)
+            bear_pb = (c < w_ref) if use_close else (l < w_ref)
+            can_lock_h = (w_trend == -1 and bear_pb) or (w_trend == 1 and w_bos and bear_pb) or bear_choch
+            if can_lock_h and blk > w_ext_blk:
+                pivots.append({"ts": w_ext_ts, "p": round(w_ext, 2), "t": "H"})
+                if w_trend == 1 and not bear_choch:
+                    run_start_p, run_end_p, run_dir = w_last_piv, w_ext, 1
+                w_prev_h, w_last_piv, w_last_piv_ts = w_ext, w_ext, w_ext_ts
+                if bear_choch:
+                    w_trend, w_bos = -1, True
+                else:
+                    w_bos = False
+                w_dir, w_ext, w_ext_ts, w_ext_blk, w_ref = -1, l, ts, blk, h
+                if w_dir == w_trend:
+                    run_start_p, run_end_p, run_dir = w_last_piv, w_ext, -1
+        elif w_dir == -1:
+            if l < w_ext:
+                w_ext, w_ext_ts, w_ext_blk, w_ref = l, ts, blk, h
+            if w_prev_l is not None and c < w_prev_l:
+                if w_trend == 1:
+                    w_trend = -1
+                w_bos = True
+            bull_choch = (w_trend == -1 and not w_bos and c > w_last_piv)
+            bull_pb = (c > w_ref) if use_close else (h > w_ref)
+            can_lock_l = (w_trend == 1 and bull_pb) or (w_trend == -1 and w_bos and bull_pb) or bull_choch
+            if can_lock_l and blk > w_ext_blk:
+                pivots.append({"ts": w_ext_ts, "p": round(w_ext, 2), "t": "L"})
+                if w_trend == -1 and not bull_choch:
+                    run_start_p, run_end_p, run_dir = w_last_piv, w_ext, -1
+                w_prev_l, w_last_piv, w_last_piv_ts = w_ext, w_ext, w_ext_ts
+                if bull_choch:
+                    w_trend, w_bos = 1, True
+                else:
+                    w_bos = False
+                w_dir, w_ext, w_ext_ts, w_ext_blk, w_ref = 1, h, ts, blk, l
+                if w_dir == w_trend:
+                    run_start_p, run_end_p, run_dir = w_last_piv, w_ext, 1
+
+    if w_dir == 0 or not pivots:
+        return None
+
+    lts, lo, lh, ll, lc, _ = w_bars[-1]
+    if w_dir == 1:
+        live_p = max(w_ext, lh)
+        live_ts = lts if lh >= w_ext else w_ext_ts
+        live_h, live_l = live_p, w_last_piv
+    else:
+        live_p = min(w_ext, ll)
+        live_ts = lts if ll <= w_ext else w_ext_ts
+        live_h, live_l = w_last_piv, live_p
+
+    pivots.append({"ts": int(live_ts), "p": round(live_p, 2), "t": "H" if w_dir == 1 else "L"})
+
+    live_run_h = live_h if w_dir == w_trend else (run_end_p if run_dir == 1 else run_start_p)
+    live_run_l = live_l if w_dir == w_trend else (run_end_p if run_dir == -1 else run_start_p)
+    eq50 = round((live_run_h + live_run_l) * 0.5, 2) if (live_run_h and live_run_l) else round(lc, 2)
+
+    return {
+        "w_trend": w_trend, "w_dir": w_dir, "w_bos": w_bos,
+        "eq50": eq50, "pivots": pivots, "leg_start_ts": w_last_piv_ts
+    }
+
+def run_3h_pine(bars_3h, w_dir, w_bos, use_close=True):
+    if len(bars_3h) < 4:
+        return [], "Developing"
+    lock_bull = (w_dir == 1 and not w_bos)
+    lock_bear = (w_dir == -1 and not w_bos)
+
+    h_t = h_d = 0
+    h_b = False
+    h_e = h_et = h_r = h_lp = h_lpt = h_ap = h_apt = h_ph = h_pl = None
+    pivots = []
+
+    for ts, o, h, l, c, _ in bars_3h[:-1]:
+        ts = int(ts)
+        if h_d == 0:
+            h_t = w_dir if w_dir != 0 else (1 if c >= o else -1)
+            h_d, h_b = h_t, True
+            h_lp = l if h_d == 1 else h
+            h_lpt = h_apt = h_et = ts
+            h_ap, h_pl, h_ph = h_lp, l, h
+            h_e = h if h_d == 1 else l
+            h_r = l if h_d == 1 else h
+            pivots.append({"ts": h_lpt, "p": round(h_lp, 2), "t": "L" if h_d == 1 else "H"})
+        elif h_d == 1:
+            if h > h_e:
+                h_e, h_et, h_r = h, ts, l
+            if h_ph is not None and c > h_ph:
+                if h_t == -1 and not lock_bear:
+                    h_t = 1
+                h_b = True
+            bc = (h_t == 1 and not h_b and c < h_lp)
+            bp = (c < h_r) if use_close else (l < h_r)
+            if bc and lock_bull and h_apt is not None:
+                if len(pivots) > 1:
+                    pivots.pop()
+                h_lp, h_lpt = h_ap, h_apt
+                h_d, h_b, h_e, h_et, h_r = -1, False, l, ts, h
+            elif ((h_t == -1 and bp) or (h_t == 1 and h_b and bp) or (bc and not lock_bull)) and ts > h_et:
+                pivots.append({"ts": h_et, "p": round(h_e, 2), "t": "H"})
+                h_ap, h_apt = h_lp, h_lpt
+                h_ph, h_lp, h_lpt = h_e, h_e, h_et
+                if bc and not lock_bull:
+                    h_t, h_b = -1, True
+                else:
+                    h_b = False
+                h_d, h_e, h_et, h_r = -1, l, ts, h
+        elif h_d == -1:
+            if l < h_e:
+                h_e, h_et, h_r = l, ts, h
+            if h_pl is not None and c < h_pl:
+                if h_t == 1 and not lock_bull:
+                    h_t = -1
+                h_b = True
+            bc = (h_t == -1 and not h_b and c > h_lp)
+            bp = (c > h_r) if use_close else (h > h_r)
+            if bc and lock_bear and h_apt is not None:
+                if len(pivots) > 1:
+                    pivots.pop()
+                h_lp, h_lpt = h_ap, h_apt
+                h_d, h_b, h_e, h_et, h_r = 1, False, h, ts, l
+            elif ((h_t == 1 and bp) or (h_t == -1 and h_b and bp) or (bc and not lock_bear)) and ts > h_et:
+                pivots.append({"ts": h_et, "p": round(h_e, 2), "t": "L"})
+                h_ap, h_apt = h_lp, h_lpt
+                h_pl, h_lp, h_lpt = h_e, h_e, h_et
+                if bc and not lock_bear:
+                    h_t, h_b = 1, True
+                else:
+                    h_b = False
+                h_d, h_e, h_et, h_r = 1, h, ts, l
+
+    lts, _, lh, ll, _, _ = bars_3h[-1]
+    if h_d == 1:
+        lp = max(h_e, lh)
+        lt = int(lts) if lh >= h_e else h_et
+    else:
+        lp = min(h_e, ll)
+        lt = int(lts) if ll <= h_e else h_et
+    if h_d != 0:
+        pivots.append({"ts": lt, "p": round(lp, 2), "t": "H" if h_d == 1 else "L"})
+
+    st3 = "3H HH-HL (BULL)" if h_t == 1 else ("3H LH-LL (BEAR)" if h_t == -1 else "INIT")
+    if h_t != 0 and h_d != h_t:
+        st3 += " • 3H PB"
+    return pivots, st3
 
 def analyze_weekly(sym, daily):
     w_bars = resample_weekly(daily)
-    pivs = calc_zigzag(w_bars, mult=1.2)
-    if len(pivs) < 3:
+    res = run_weekly_pine(w_bars, use_close=True)
+    if not res or len(res["pivots"]) < 2:
         return None
     ltp = round(float(daily[-1][4]), 2)
-    highs = [p["p"] for p in pivs if p["t"] == "H"]
-    lows = [p["p"] for p in pivs if p["t"] == "L"]
-
-    # Determine Weekly Trend (BOS / HH-HL vs LH-LL)
-    bull_pts = (1 if (len(highs) >= 2 and highs[-1] > highs[-2]) else 0) + (1 if (len(lows) >= 2 and lows[-1] > lows[-2]) else 0)
-    bear_pts = (1 if (len(highs) >= 2 and highs[-1] < highs[-2]) else 0) + (1 if (len(lows) >= 2 and lows[-1] < lows[-2]) else 0)
-    if bull_pts > bear_pts:
-        trend = "BULLISH"
-    elif bear_pts > bull_pts:
-        trend = "BEARISH"
-    else:
-        trend = "BULLISH" if ltp >= (pivs[-2]["p"] + pivs[-1]["p"]) / 2 else "BEARISH"
-
-    # Latest leg direction -> RUN vs PULLBACK
-    last_up = pivs[-1]["p"] > pivs[-2]["p"]
-    wave = "RUN" if ((trend == "BULLISH" and last_up) or (trend == "BEARISH" and not last_up)) else "PULLBACK"
-
-    # W-RUN 50% EQ Line
-    if wave == "RUN":
-        run_a, run_b = pivs[-2]["p"], pivs[-1]["p"]
-    else:
-        run_a, run_b = (pivs[-3]["p"], pivs[-2]["p"]) if len(pivs) >= 3 else (pivs[-2]["p"], pivs[-1]["p"])
-    eq50 = round((run_a + run_b) / 2.0, 2)
-    if trend == "BULLISH":
-        zone = "DISCOUNT" if ltp <= eq50 else "PREMIUM"
-    else:
-        zone = "PREMIUM" if ltp >= eq50 else "DISCOUNT"
-
-    # Keep last 7 weekly pivots for clean diagram
-    show_pivs = pivs[-7:]
-    leg_start_ts = show_pivs[-2]["ts"]
+    trend = "BULLISH" if res["w_trend"] == 1 else "BEARISH"
+    wave = "RUN" if res["w_dir"] == res["w_trend"] else "PULLBACK"
+    eq50 = res["eq50"]
+    zone = ("DISCOUNT" if ltp <= eq50 else "PREMIUM") if trend == "BULLISH" else ("PREMIUM" if ltp >= eq50 else "DISCOUNT")
+    show_pivs = res["pivots"][-7:]
+    leg_start_ts = res["leg_start_ts"]
     info = {
         "sym": sym, "sector": SECTOR.get(sym, "OTHER"), "ltp": ltp,
         "trend": trend, "wave": wave, "eq50": eq50, "zone": zone,
         "leg_start": datetime.fromtimestamp(leg_start_ts, IST).strftime("%d %b"),
-        "w_pivots": show_pivs, "leg_start_ts": leg_start_ts
+        "w_pivots": show_pivs, "leg_start_ts": leg_start_ts,
+        "w_dir": res["w_dir"], "w_bos": res["w_bos"]
     }
     WEEKLY_MAP[sym] = info
-    return {k: v for k, v in info.items() if k not in ("w_pivots", "leg_start_ts")}
+    return {k: v for k, v in info.items() if k not in ("w_pivots", "leg_start_ts", "w_dir", "w_bos")}
 
 def structure_job():
     try:
@@ -740,33 +855,16 @@ def get_structure_detail(sym):
     if not w:
         return {"error": f"Unable to map weekly zigzag for {sym}"}
 
-    # Fetch 3H (180m) candles covering the latest Weekly leg
-    days_back = min(90, max(20, int((time.time() - w["leg_start_ts"]) / 86400) + 10))
+    days_back = min(90, max(25, int((time.time() - w["leg_start_ts"]) / 86400) + 10))
     c3h = candles(f"NSE:{sym}-EQ", days_back, res="180")
     sub3h = [x for x in c3h if int(x[0]) >= w["leg_start_ts"] - 86400]
-    p3h = calc_zigzag(sub3h, mult=1.0) if len(sub3h) >= 5 else []
-
-    # Classify 3H Structure
-    h3 = [p["p"] for p in p3h if p["t"] == "H"]
-    l3 = [p["p"] for p in p3h if p["t"] == "L"]
-    st3 = "Developing"
-    if len(h3) >= 2 and len(l3) >= 2:
-        if h3[-1] > h3[-2] and l3[-1] > l3[-2]:
-            st3 = "3H HH-HL (Bullish)"
-        elif h3[-1] < h3[-2] and l3[-1] < l3[-2]:
-            st3 = "3H LH-LL (Bearish)"
-        elif h3[-1] > h3[-2] and l3[-1] <= l3[-2]:
-            st3 = "3H Bull ChoCh"
-        else:
-            st3 = "3H Bear ChoCh"
-    elif len(p3h) >= 2:
-        st3 = "3H Rising" if p3h[-1]["p"] > p3h[-2]["p"] else "3H Falling"
+    p3h, st3 = run_3h_pine(sub3h, w["w_dir"], w["w_bos"], use_close=True)
 
     return {
         "sym": sym, "ltp": w["ltp"], "trend": w["trend"], "wave": w["wave"],
         "eq50": w["eq50"], "zone": w["zone"], "st3": st3,
         "w_pivots": [{"ts": p["ts"], "p": p["p"], "t": p["t"], "d": datetime.fromtimestamp(p["ts"], IST).strftime("%d %b")} for p in w["w_pivots"]],
-        "h3_pivots": [{"ts": p["ts"], "p": p["p"], "t": p["t"]} for p in p3h]
+        "h3_pivots": p3h
     }
 
 # ---------- ROUTES ----------
@@ -861,7 +959,7 @@ HTML_PAGE = """<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>QuantFlow Master v7.0</title>
+<title>QuantFlow Master v7.1</title>
 <style>
   *{box-sizing:border-box;font-family:system-ui,-apple-system,sans-serif}
   body{margin:0;background:#f4f6f9;color:#111827}
@@ -901,7 +999,7 @@ HTML_PAGE = """<!DOCTYPE html>
 </head>
 <body>
 <header>
-  <div class="brand">Quant<span>Flow</span> v7.0</div>
+  <div class="brand">Quant<span>Flow</span> v7.1</div>
   <div style="display:flex;gap:8px;align-items:center">
     <span class="badge {{ 'ok' if connected else 'off' }}">{{ 'FYERS LIVE' if connected else 'NOT CONNECTED' }}</span>
     <button class="btn" style="padding:5px 9px" onclick="document.getElementById('loginBox').style.display='block'">Fyers Login</button>
@@ -994,7 +1092,7 @@ HTML_PAGE = """<!DOCTYPE html>
   <div id="view-struct" class="view">
     <div class="card">
       <div class="controls" style="margin-bottom:6px">
-        <strong style="font-size:15px">📐 Market Structure (Weekly Trend + 3H Zigzag)</strong>
+        <strong style="font-size:15px">📐 Market Structure (Exact Pine v6.0 W + 3H Engine)</strong>
         <button class="btn" style="background:#0284c7;color:#fff;margin-left:auto" onclick="runStruct()">Scan Weekly Structure</button>
       </div>
       <div id="structMsg" style="font-size:11.5px;color:#0284c7;font-weight:700;margin-bottom:10px">Click "Scan Weekly Structure" to map all F&O stocks (shares cache with ML Radar).</div>
