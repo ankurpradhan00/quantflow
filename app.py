@@ -87,7 +87,7 @@ def get_redirect_uri():
 def api(path, **params):
     cfg = load_config()
     with LOCK:
-        time.sleep(max(0, 0.30 - (time.time() - LAST[0])))
+        time.sleep(max(0, 1.25 - (time.time() - LAST[0])))
         LAST[0] = time.time()
     r = requests.get(
         BASE + path, params=params, timeout=12,
