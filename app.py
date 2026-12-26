@@ -300,7 +300,6 @@ def train_intraday_ml():
                     d_str = datetime.fromtimestamp(bar[0], IST).strftime("%Y-%m-%d")
                     days_map[d_str].append(bar)
                 d_keys = sorted(days_map.keys())
-                # Save latest completed day context for live 9:30 scoring
                 comp_days = [d for d in d_keys if d != td and len(days_map[d]) >= 4]
                 if len(comp_days) >= 6:
                     last_d = days_map[comp_days[-1]]
@@ -315,7 +314,6 @@ def train_intraday_ml():
                         "avg_rng": max(float(np.mean(rngs)), pdc * 0.002),
                         "avg_v30": max(float(np.mean(v30s)), 1.0)
                     }
-                # Build training samples (9:15-9:45 AM -> rest of day +-1.5% before VWAP/OR SL)
                 for idx_d in range(10, len(comp_days)):
                     dk = comp_days[idx_d]
                     bars = days_map[dk]
@@ -419,7 +417,6 @@ def score_intraday_ml(sym, op, hi, lo, lp, vol, atp, mins):
         return None, None
     ctx = INTRA_ML["prev_ctx"][sym]
     rng = max(hi - lo, op * 0.001)
-    # Normalize current volume to 30-min equivalent during early session
     vol_30_est = vol * (30.0 / max(min(mins, 30), 1)) if mins < 30 else vol * (30.0 / max(mins, 30))
     f = np.array([[
         (op - ctx["pdc"]) / max(ctx["pdc"], 1.0),
@@ -452,7 +449,6 @@ def merged(r):
     c = CONF.get(r["sym"])
     if c and time.time() - c["ts"] <= 360:
         v = dict(c["view"])
-        # Upgrade to ML + FLOW SNIPER if both ML and 10-point checks align
         if res.get("ml_prob") and res["ml_prob"] >= 55 and (v.get("checks") or 0) >= 6:
             v["sig"] = "ML + FLOW SNIPER " + ("UP" if res.get("ml_dir") == 1 else "FALL")
         else:
@@ -622,7 +618,6 @@ def scan():
         score = round(clamp(50 + raw * 50 / 75, 1, 99))
         hold = sum(x[3] for x in h) / max(len(h), 1)
 
-        # 9:30-10:00 Intraday ML Scoring
         ml_up, ml_dn = score_intraday_ml(s, op, hi, lo, lp, vol, atp, mins)
         ml_prob, ml_dir = None, 0
         if ml_up is not None and ml_dn is not None:
@@ -835,7 +830,7 @@ def record_all_indices():
         except Exception:
             pass
 
-# ---------- 3. ML NEXT DAY RADAR (40-DAY BACKTEST) ----------
+# ---------- 3. ML NEXT DAY RADAR (AUTO-CHAMPION: LOGISTIC VS GBOOST ON 40D BACKTEST) ----------
 def features(c):
     a = np.array(c, float)
     ts, o, h, l, cl, v = a[:, :6].T
@@ -874,7 +869,7 @@ def radar_job():
                         days[d].append((s, f, y, hi, lo, cl))
             except Exception:
                 pass
-        RADAR["msg"] = "Training Logistic Regression ML model..."
+        RADAR["msg"] = "Auto-Champion: Training Logistic Regression..."
         data = {}
         for d in sorted(days):
             if len(days[d]) < 50:
@@ -887,21 +882,42 @@ def radar_job():
         lab = keys[:-1]
         train, test = lab[:-40], lab[-40:]
         X = np.vstack([data[d][0] for d in train])
-        Y = np.concatenate([data[d][1] for d in train]) > 0
+        Y = (np.concatenate([data[d][1] for d in train]) > 0).astype(int)
+
+        # Model 1: Logistic Regression
         mu, sd = X.mean(0), X.std(0) + 1e-9
         Z = np.c_[np.ones(len(X)), np.clip((X - mu) / sd, -4, 4)]
         w = np.zeros(Z.shape[1])
         for _ in range(500):
             p = 1 / (1 + np.exp(-Z @ w))
             w -= 0.3 * (Z.T @ (p - Y) / len(Y) + 0.01 * w)
-        prob = lambda M: 1 / (1 + np.exp(-np.c_[np.ones(len(M)), np.clip((M - mu) / sd, -4, 4)] @ w))
-        hit, edge = {1: [], -1: []}, {1: [], -1: []}
-        for d in test:
-            order = np.argsort(prob(data[d][0]))
-            for side, idx in ((1, order[-5:]), (-1, order[:5])):
-                ex = side * data[d][1][idx]
-                hit[side] += list(ex > 0)
-                edge[side] += list(ex)
+        prob_lr = lambda M: 1 / (1 + np.exp(-np.c_[np.ones(len(M)), np.clip((M - mu) / sd, -4, 4)] @ w))
+
+        def eval_model(fn):
+            h, e = {1: [], -1: []}, {1: [], -1: []}
+            for d in test:
+                order = np.argsort(fn(data[d][0]))
+                for side, idx in ((1, order[-5:]), (-1, order[:5])):
+                    ex = side * data[d][1][idx]
+                    h[side] += list(ex > 0)
+                    e[side] += list(ex)
+            return float(np.mean(h[1] + h[-1])), h, e
+
+        lr_score, hit, edge = eval_model(prob_lr)
+        champ_name, prob = "Logistic", prob_lr
+
+        # Model 2: Gradient Boosting (Auto-Champion Battle on 40D Backtest)
+        if HistGradientBoostingClassifier is not None:
+            RADAR["msg"] = "Auto-Champion: Testing GBoost vs Logistic on 40D..."
+            gb = HistGradientBoostingClassifier(
+                max_iter=60, max_depth=3, learning_rate=0.05, min_samples_leaf=30, random_state=42
+            )
+            gb.fit(X, Y)
+            prob_gb = lambda M: gb.predict_proba(M)[:, 1]
+            gb_score, hit_gb, edge_gb = eval_model(prob_gb)
+            if gb_score > lr_score:
+                champ_name, prob, hit, edge = "GBoost", prob_gb, hit_gb, edge_gb
+
         Xl, _, rows = data[keys[-1]]
         P = prob(Xl)
         order = np.argsort(P)
@@ -935,11 +951,11 @@ def radar_job():
                 })
             res[name] = sorted(picks, key=lambda r: r["rank"], reverse=True)[:5]
             res[name + "_test"] = (
-                f"Last {len(test)} days backtest: Hit rate {100*np.mean(hit[side]):.0f}%, "
+                f"[{champ_name} Won] Last {len(test)} days backtest: Hit rate {100*np.mean(hit[side]):.0f}%, "
                 f"Avg edge {100*np.mean(edge[side]):.2f}% per pick"
             )
         res["date"] = datetime.fromtimestamp(keys[-1], IST).strftime("%d %b %Y")
-        RADAR["data"], RADAR["msg"] = res, f"Done ({now().strftime('%H:%M IST')})"
+        RADAR["data"], RADAR["msg"] = res, f"Done • Champion: {champ_name} ({now().strftime('%H:%M IST')})"
     except Exception as e:
         RADAR["msg"] = f"Failed: {str(e)[:120]}"
     finally:
@@ -1471,7 +1487,6 @@ def master_poller():
             live = is_td and "09:15" <= hm <= "15:30"
 
             if connected():
-                # Auto-train 9:30 ML Sniper at 08:45 AM on trading days
                 if is_td and "08:45" <= hm < "09:15" and INTRA_ML["date"] != today() and not INTRA_ML["running"]:
                     INTRA_ML["running"] = True
                     train_intraday_ml()
@@ -1704,7 +1719,7 @@ HTML_PAGE = """<!DOCTYPE html>
 </head>
 <body>
 <header>
-  <div class="brand">Quant<span>Flow</span> v7.7 <span style="font-size:11px;color:#38bdf8;font-weight:600">9:30 ML SNIPER</span></div>
+  <div class="brand">Quant<span>Flow</span> v7.7 <span style="font-size:11px;color:#38bdf8;font-weight:600">AUTO-CHAMPION</span></div>
   <div style="display:flex;gap:8px;align-items:center">
     <span class="badge {{ 'ok' if connected else 'off' }}">{{ 'FYERS LIVE' if connected else 'NOT CONNECTED' }}</span>
     <button class="btn" style="padding:5px 9px" onclick="document.getElementById('loginBox').style.display='block'">Fyers Login</button>
@@ -1788,7 +1803,7 @@ HTML_PAGE = """<!DOCTYPE html>
   <div id="view-radar" class="view">
     <div class="card">
       <div class="controls" style="margin-bottom:4px">
-        <strong style="font-size:15px">🔮 ML Next Day Radar (Auto EOD 3:35 PM)</strong>
+        <strong style="font-size:15px">🔮 ML Next Day Radar (Auto-Champion: Logistic vs GBoost)</strong>
         <button class="btn" style="background:#0284c7;color:#fff;margin-left:auto" onclick="runRadar()">Run ML Radar</button>
       </div>
       <div id="radarMsg" style="font-size:12px;color:#0284c7;font-weight:700">Auto-runs at 3:35 PM IST.</div>
