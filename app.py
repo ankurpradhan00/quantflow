@@ -3,7 +3,7 @@ from collections import deque, defaultdict
 from datetime import datetime, timedelta, timezone
 import numpy as np
 import requests
-from flask import Flask, request, redirect, jsonify, render_template_string
+from flask import Flask, request, redirect, jsonify, render_template_string, session
 
 try:
     from fyers_apiv3.FyersWebsocket import data_ws
@@ -16,8 +16,12 @@ except Exception:
     HistGradientBoostingClassifier = None
 
 app = Flask(__name__)
+APP_PASSWORD = os.environ.get("APP_PASSWORD", "").strip()
+app.secret_key = hashlib.sha256((APP_PASSWORD + "quantflow_v79_secret").encode()).hexdigest()
+
 CONFIG_FILE = "fyers_config.json"
 FLOW_LOG_FILE = "flow_signals_log.json"
+SHARE_FILE = "share_state.json"
 IST = timezone(timedelta(hours=5, minutes=30))
 BASE = "https://api-t1.fyers.in"
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
@@ -75,6 +79,7 @@ AI_BRIEF = {
 }
 FLOW_LOG = {"session_date": "", "items": {}}
 FLOW_LOG_LOCK = threading.Lock()
+SHARE_STATE = {"on": False}
 LIVE_OHLC = {}
 DAILY_CACHE = {}
 WEEKLY_MAP = {}
@@ -95,6 +100,104 @@ WS_LOCK = threading.Lock()
 now = lambda: datetime.now(IST)
 today = lambda: now().strftime("%Y-%m-%d")
 clamp = lambda x, a=-1.0, b=1.0: max(a, min(b, x))
+
+# ---------- SHARE ON/OFF + ADMIN LOCK ----------
+def load_share_state():
+    if os.path.exists(SHARE_FILE):
+        try:
+            with open(SHARE_FILE, "r") as f:
+                SHARE_STATE["on"] = bool(json.load(f).get("on", False))
+        except Exception:
+            pass
+
+def save_share_state():
+    try:
+        with open(SHARE_FILE, "w") as f:
+            json.dump(SHARE_STATE, f)
+    except Exception:
+        pass
+
+load_share_state()
+
+def pwd_hash():
+    return hashlib.sha256(APP_PASSWORD.encode()).hexdigest()
+
+def is_admin():
+    if not APP_PASSWORD:
+        return True
+    return session.get("auth_hash") == pwd_hash()
+
+@app.before_request
+def require_access():
+    if not APP_PASSWORD:
+        return
+    if request.path in ("/health", "/login", "/logout", "/callback"):
+        return
+    if is_admin():
+        return
+    # Admin-only actions blocked for shared guests
+    if request.path in ("/save_keys", "/api/toggle_share", "/api/train_intra_ml"):
+        return jsonify(error="Admin only."), 403
+    if SHARE_STATE["on"]:
+        return
+    if request.path.startswith("/api/"):
+        return jsonify(error="Dashboard is currently private."), 401
+    return redirect("/login")
+
+LOGIN_PAGE = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>QuantFlow Login</title>
+<style>
+  *{box-sizing:border-box;font-family:system-ui,-apple-system,sans-serif}
+  body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0f172a;color:#f8fafc;padding:16px}
+  .box{width:100%;max-width:340px;background:#1e293b;border:1px solid #334155;border-radius:14px;padding:22px;box-shadow:0 10px 25px rgba(0,0,0,.35)}
+  h2{margin:0 0 6px;font-size:20px} h2 span{color:#38bdf8}
+  p{margin:0 0 16px;font-size:12.5px;color:#94a3b8}
+  input{width:100%;padding:10px 12px;border:1px solid #475569;border-radius:8px;background:#0f172a;color:#fff;font-size:14px;margin-bottom:12px}
+  button{width:100%;padding:10px;border:none;border-radius:8px;background:#0284c7;color:#fff;font-weight:700;font-size:14px;cursor:pointer}
+  .err{color:#f87171;font-size:12px;margin-bottom:10px;font-weight:600}
+</style>
+</head>
+<body>
+  <div class="box">
+    <h2>Quant<span>Flow</span> &#128274;</h2>
+    <p>Private Trading Terminal (Sharing is OFF). Admin password required.</p>
+    {% if err %}<div class="err">{{ err }}</div>{% endif %}
+    <form method="POST">
+      <input type="password" name="password" placeholder="Enter Admin Password" autofocus required>
+      <button type="submit">Unlock Dashboard</button>
+    </form>
+  </div>
+</body>
+</html>"""
+
+@app.route("/login", methods=["GET", "POST"])
+def login():
+    if not APP_PASSWORD:
+        return redirect("/")
+    err = ""
+    if request.method == "POST":
+        if request.form.get("password", "").strip() == APP_PASSWORD:
+            session["auth_hash"] = pwd_hash()
+            session.permanent = True
+            return redirect("/")
+        err = "Wrong password. Try again."
+    return render_template_string(LOGIN_PAGE, err=err)
+
+@app.route("/logout")
+def logout():
+    session.clear()
+    return redirect("/login")
+
+@app.route("/api/toggle_share", methods=["POST"])
+def api_toggle_share():
+    if not is_admin():
+        return jsonify(error="Admin only"), 403
+    SHARE_STATE["on"] = not SHARE_STATE["on"]
+    save_share_state()
+    return jsonify(on=SHARE_STATE["on"])
 
 def is_trading_day(dt):
     return dt.weekday() < 5 and dt.strftime("%Y-%m-%d") not in NSE_HOLIDAYS
@@ -1463,7 +1566,7 @@ def get_structure_detail(sym):
         "h3_pivots": p3h
     }
 
-# ---------- 6. v7.8 DEEP-THINKING AI MARKET BRIEF (GEMINI 2.5 PRO / FLASH + LIVE SEARCH) ----------
+# ---------- 6. DEEP-THINKING AI MARKET BRIEF (GEMINI 2.5 PRO / FLASH + LIVE SEARCH) ----------
 def build_ai_context():
     td = today()
     flow_rows = [merged(r) for r in S["flow"]] if S["flow"] else []
@@ -1625,7 +1728,10 @@ def health():
 def home():
     cfg = load_config()
     return render_template_string(
-        HTML_PAGE, app_id=cfg.get("app_id", ""), secret_id=cfg.get("secret_id", ""), connected=connected()
+        HTML_PAGE,
+        app_id=cfg.get("app_id", ""), secret_id=cfg.get("secret_id", ""),
+        connected=connected(), has_lock=bool(APP_PASSWORD),
+        admin=is_admin(), share_on=SHARE_STATE["on"]
     )
 
 @app.route("/save_keys", methods=["POST"])
@@ -1785,11 +1891,11 @@ HTML_PAGE = """<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>QuantFlow Master v7.8</title>
+<title>QuantFlow Master v7.9</title>
 <style>
   *{box-sizing:border-box;font-family:system-ui,-apple-system,sans-serif}
   body{margin:0;background:#f4f6f9;color:#111827}
-  header{background:#0f172a;color:#fff;padding:10px 14px;display:flex;justify-content:space-between;align-items:center;position:sticky;top:0;z-index:20}
+  header{background:#0f172a;color:#fff;padding:10px 14px;display:flex;justify-content:space-between;align-items:center;position:sticky;top:0;z-index:20;gap:8px;flex-wrap:wrap}
   .brand{font-weight:800;font-size:17px}.brand span{color:#38bdf8}
   .badge{font-size:11px;padding:4px 9px;border-radius:99px;font-weight:700}
   .ok{background:#16a34a;color:#fff}.off{background:#dc2626;color:#fff}
@@ -1830,11 +1936,21 @@ HTML_PAGE = """<!DOCTYPE html>
 </head>
 <body>
 <header>
-  <div class="brand">Quant<span>Flow</span> v7.8 <span style="font-size:11px;color:#38bdf8;font-weight:600">DEEP AI</span></div>
-  <div style="display:flex;gap:8px;align-items:center">
+  <div class="brand">Quant<span>Flow</span> v7.9</div>
+  <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
     <button class="btn" style="background:#7c3aed;color:#fff;padding:5px 10px" onclick="toggleAiBrief()">&#129302; AI Brief</button>
     <span class="badge {{ 'ok' if connected else 'off' }}">{{ 'FYERS LIVE' if connected else 'NOT CONNECTED' }}</span>
-    <button class="btn" style="padding:5px 9px" onclick="document.getElementById('loginBox').style.display='block'">Fyers Login</button>
+    {% if admin %}
+      {% if has_lock %}
+      <button id="shareBtn" class="btn" style="padding:5px 10px;background:{{ '#16a34a' if share_on else '#475569' }};color:#fff" onclick="toggleShare()">
+        {{ '🔓 Share: ON' if share_on else '🔒 Share: OFF' }}
+      </button>
+      {% endif %}
+      <button class="btn" style="padding:5px 9px" onclick="document.getElementById('loginBox').style.display='block'">Fyers Login</button>
+      {% if has_lock %}<a href="/logout" class="btn" style="padding:5px 9px;background:#334155;color:#fff;text-decoration:none" title="Admin Logout">&#128274;</a>{% endif %}
+    {% else %}
+      <a href="/login" class="btn" style="padding:5px 9px;background:#334155;color:#fff;text-decoration:none">Admin</a>
+    {% endif %}
   </div>
 </header>
 
@@ -1863,6 +1979,7 @@ HTML_PAGE = """<!DOCTYPE html>
     <div id="aiBriefBody" class="ai-body"></div>
   </div>
 
+  {% if admin %}
   <div id="loginBox" class="card" style="display:{{ 'none' if connected else 'block' }}">
     <h3 style="margin:0 0 8px;font-size:15px">Connect Fyers API</h3>
     <form action="/save_keys" method="POST" style="display:flex;flex-wrap:wrap;gap:8px">
@@ -1871,6 +1988,7 @@ HTML_PAGE = """<!DOCTYPE html>
       <button type="submit" class="btn active" style="background:#0284c7">Save &amp; Login with Fyers</button>
     </form>
   </div>
+  {% endif %}
 
   <!-- TAB 1: INTRADAY 10-POINT FLOW + 9:30 ML SNIPER -->
   <div id="view-flow" class="view active">
@@ -1885,7 +2003,7 @@ HTML_PAGE = """<!DOCTYPE html>
         <select id="flowSec" onchange="renderFlow()"><option value="ALL">All Sectors</option></select>
         <input type="text" id="flowSearch" placeholder="Search stock..." oninput="renderFlow()" style="width:125px">
         <button class="btn" style="background:#0284c7;color:#fff" onclick="fetchFlow(true)">&#8635; Scan Now</button>
-        <button class="btn" style="background:#7c3aed;color:#fff" onclick="trainIntraML()">&#129504; Train 9:30 ML</button>
+        {% if admin %}<button class="btn" style="background:#7c3aed;color:#fff" onclick="trainIntraML()">&#129504; Train 9:30 ML</button>{% endif %}
         <span id="flowMeta" style="font-size:11px;color:#64748b;margin-left:auto">Loading...</span>
       </div>
       <div id="intraMlMsg" style="font-size:11.5px;color:#7c3aed;font-weight:700;margin-bottom:8px">9:30-10:00 ML Sniper: Initializing...</div>
@@ -1998,6 +2116,17 @@ HTML_PAGE = """<!DOCTYPE html>
 <script>
 let FLOW_ROWS = [], SECTORS = [], STRUCT_ROWS = [], DESK_SUB = 'table', STRUCT_TREND = 'BULLISH', ACTIVE_TAB = 'flow';
 
+async function toggleShare(){
+  const r = await fetch('/api/toggle_share', {method:'POST'});
+  const d = await r.json();
+  if(d.error) return;
+  const btn = document.getElementById('shareBtn');
+  if(btn){
+    btn.style.background = d.on ? '#16a34a' : '#475569';
+    btn.innerText = d.on ? '🔓 Share: ON' : '🔒 Share: OFF';
+  }
+}
+
 function toggleAiBrief(){
   const box = document.getElementById('aiBriefBox');
   const show = box.style.display !== 'block';
@@ -2075,12 +2204,13 @@ const sigCls = s => !s?'t-mid':/SNIPER/.test(s)?'t-ml':/BROKEN|COVERING|UNWIND/.
 async function trainIntraML(){
   const r = await fetch('/api/train_intra_ml', {method:'POST'});
   const d = await r.json();
-  document.getElementById('intraMlMsg').innerText = d.msg;
+  document.getElementById('intraMlMsg').innerText = d.msg || d.error || '';
   if(d.running) setTimeout(() => fetchFlow(false), 5000);
 }
 
 async function fetchFlow(force){
   const r = await fetch('/api/flow' + (force ? '?now=1' : ''));
+  if(r.status === 401){ location.href = '/login'; return; }
   const d = await r.json();
   FLOW_ROWS = d.rows || [];
   SECTORS = d.sectors || [];
