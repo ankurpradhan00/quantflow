@@ -5,6 +5,11 @@ import numpy as np
 import requests
 from flask import Flask, request, redirect, jsonify, render_template_string
 
+try:
+    from fyers_apiv3.FyersWebsocket import data_ws
+except Exception:
+    data_ws = None
+
 app = Flask(__name__)
 CONFIG_FILE = "fyers_config.json"
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -54,6 +59,11 @@ OIH = defaultdict(lambda: deque(maxlen=40))
 ROT = [0]
 LOCK, LAST = threading.Lock(), [0.0]
 
+# ---------- WEBSOCKET LIVE TICK ENGINE ----------
+LIVE_TICKS = {}
+WS_STATE = {"client": None, "connected": False, "token": "", "subs": set()}
+WS_LOCK = threading.Lock()
+
 now = lambda: datetime.now(IST)
 today = lambda: now().strftime("%Y-%m-%d")
 clamp = lambda x, a=-1.0, b=1.0: max(a, min(b, x))
@@ -84,6 +94,61 @@ def connected():
     cfg = load_config()
     return bool(cfg.get("access_token") and cfg.get("token_date") == today())
 
+def ensure_ws(symbols):
+    if data_ws is None or not connected():
+        return
+    clean_syms = [s for s in symbols if s]
+    if not clean_syms:
+        return
+    cfg = load_config()
+    tok = f"{cfg['app_id']}:{cfg['access_token']}"
+    with WS_LOCK:
+        need_start = (WS_STATE["client"] is None) or (WS_STATE["token"] != tok)
+        if need_start:
+            WS_STATE["subs"] = set(clean_syms)
+            WS_STATE["token"] = tok
+            WS_STATE["connected"] = False
+
+            def on_msg(msg):
+                if isinstance(msg, dict) and msg.get("symbol") and msg.get("ltp") is not None:
+                    try:
+                        LIVE_TICKS[msg["symbol"]] = float(msg["ltp"])
+                    except Exception:
+                        pass
+
+            def on_open():
+                WS_STATE["connected"] = True
+                try:
+                    if WS_STATE["subs"]:
+                        WS_STATE["client"].subscribe(symbols=list(WS_STATE["subs"]), data_type="SymbolUpdate")
+                except Exception:
+                    pass
+
+            def on_close(msg):
+                WS_STATE["connected"] = False
+
+            def on_err(msg):
+                WS_STATE["connected"] = False
+
+            try:
+                client = data_ws.FyersDataSocket(
+                    access_token=tok, log_path="", litemode=True, write_to_file=False,
+                    reconnect=True, on_connect=on_open, on_close=on_close, on_error=on_err, on_message=on_msg
+                )
+                WS_STATE["client"] = client
+                threading.Thread(target=client.connect, daemon=True).start()
+            except Exception:
+                WS_STATE["client"] = None
+        else:
+            new_syms = [s for s in clean_syms if s not in WS_STATE["subs"]]
+            if new_syms:
+                WS_STATE["subs"].update(new_syms)
+                if WS_STATE["connected"] and WS_STATE["client"]:
+                    try:
+                        WS_STATE["client"].subscribe(symbols=new_syms, data_type="SymbolUpdate")
+                    except Exception:
+                        pass
+
 def get_redirect_uri():
     host = request.host
     scheme = "http" if ("127.0.0.1" in host or "localhost" in host or host.startswith("192.168.")) else "https"
@@ -92,7 +157,6 @@ def get_redirect_uri():
 def api(path, **params):
     cfg = load_config()
     with LOCK:
-        # Strict 1.25s spacing = max 48 req/min (stays safely under Fyers 50 req/min limit)
         time.sleep(max(0, 1.25 - (time.time() - LAST[0])))
         LAST[0] = time.time()
     r = requests.get(
@@ -463,6 +527,8 @@ def desk(u, exp):
 
     ce_sym = ch[atm]["CE"].get("symbol", "")
     pe_sym = ch[atm]["PE"].get("symbol", "")
+    ensure_ws([sym, ce_sym, pe_sym])
+
     s_pts = get_straddle_series(u, exp, atm, ce_sym, pe_sym, straddle)
     s_vwap = s_pts[-1]["v"] if s_pts else straddle
     s_diff = round(((straddle - s_vwap) / max(s_vwap, 1)) * 100, 2)
@@ -473,6 +539,7 @@ def desk(u, exp):
     pain = min(ks, key=lambda x: sum(ch[k]["CE"]["oi"] * max(0, x-k) + ch[k]["PE"]["oi"] * max(0, k-x) for k in ks))
     payload = {
         "expiries": d.get("expiryData", [])[:6], "rows": rows, "atm": atm,
+        "spot_sym": sym, "ce_sym": ce_sym, "pe_sym": pe_sym,
         "heavy": get_heavyweights(u), "at": now().strftime("%H:%M:%S IST"),
         "verdict": "Bullish pressure" if score > 0.25 else "Bearish pressure" if score < -0.25 else "Range / no edge",
         "score": round(score * 100),
@@ -877,15 +944,10 @@ def master_poller():
             live = is_wd and "09:15" <= hm <= "15:30"
 
             if connected():
-                # 1. Option Pressure Desk (Priority: all 4 indices recorded every 3 min)
                 if live or (today(), "NIFTY", "") not in DESK_CACHE:
                     record_all_indices()
-
-                # 2. Intraday 10-Point Flow & Sector Matrix
                 if live or not S["flow"]:
                     scan()
-
-                # 3. Auto EOD Job at 3:35 PM (ML Radar + Market Structure sharing cache)
                 if is_wd and hm >= "15:35" and EOD_DONE["date"] != today():
                     EOD_DONE["date"] = today()
                     if not RADAR["running"]:
@@ -960,13 +1022,41 @@ def api_desk():
     ckey = (today(), u, exp)
     cached = DESK_CACHE.get(ckey)
     if not force and cached and time.time() - cached["ts"] < 150:
-        return jsonify(cached["data"])
+        d = cached["data"]
+        ensure_ws([d.get("spot_sym"), d.get("ce_sym"), d.get("pe_sym")])
+        return jsonify(d)
     try:
         return jsonify(desk(u, exp))
     except Exception as e:
         if cached:
             return jsonify(cached["data"])
         return jsonify(error=str(e)[:120])
+
+@app.route("/api/desk_ticks")
+def api_desk_ticks():
+    if not connected():
+        return jsonify(ok=False)
+    u = request.args.get("u", "NIFTY").strip().upper()
+    exp = request.args.get("exp", "")
+    cached = DESK_CACHE.get((today(), u, exp))
+    if not cached:
+        return jsonify(ok=False)
+    d = cached["data"]
+    spot_sym, ce_sym, pe_sym = d.get("spot_sym"), d.get("ce_sym"), d.get("pe_sym")
+    ensure_ws([spot_sym, ce_sym, pe_sym])
+
+    spot = LIVE_TICKS.get(spot_sym, d["stats"].get("Spot"))
+    ce_p = LIVE_TICKS.get(ce_sym)
+    pe_p = LIVE_TICKS.get(pe_sym)
+    straddle = round(ce_p + pe_p, 2) if (ce_p is not None and pe_p is not None) else d["stats"].get("Straddle")
+    s_vwap = d.get("straddle_vwap") or straddle or 1
+    s_diff = round(((straddle - s_vwap) / max(s_vwap, 1)) * 100, 2) if straddle else 0.0
+    s_state = "BREAKOUT > VWAP" if s_diff >= 1.5 else ("MELTING < VWAP" if s_diff <= -1.5 else "NEAR VWAP")
+    return jsonify(
+        ok=True, ws=WS_STATE["connected"], spot=round(spot, 2) if spot else None,
+        straddle=straddle, straddle_vwap=s_vwap, straddle_diff=s_diff, straddle_state=s_state,
+        at=now().strftime("%H:%M:%S IST")
+    )
 
 @app.route("/api/radar", methods=["GET", "POST"])
 def api_radar():
@@ -1000,7 +1090,7 @@ HTML_PAGE = """<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>QuantFlow Master v7.2 Auto</title>
+<title>QuantFlow Master v7.3 Live</title>
 <style>
   *{box-sizing:border-box;font-family:system-ui,-apple-system,sans-serif}
   body{margin:0;background:#f4f6f9;color:#111827}
@@ -1040,7 +1130,7 @@ HTML_PAGE = """<!DOCTYPE html>
 </head>
 <body>
 <header>
-  <div class="brand">Quant<span>Flow</span> v7.2 <span style="font-size:11px;color:#38bdf8;font-weight:600">AUTO</span></div>
+  <div class="brand">Quant<span>Flow</span> v7.3 <span style="font-size:11px;color:#38bdf8;font-weight:600">WS LIVE</span></div>
   <div style="display:flex;gap:8px;align-items:center">
     <span class="badge {{ 'ok' if connected else 'off' }}">{{ 'FYERS LIVE' if connected else 'NOT CONNECTED' }}</span>
     <button class="btn" style="padding:5px 9px" onclick="document.getElementById('loginBox').style.display='block'">Fyers Login</button>
@@ -1174,9 +1264,10 @@ HTML_PAGE = """<!DOCTYPE html>
 </div>
 
 <script>
-let FLOW_ROWS = [], SECTORS = [], STRUCT_ROWS = [], DESK_SUB = 'table', STRUCT_TREND = 'BULLISH';
+let FLOW_ROWS = [], SECTORS = [], STRUCT_ROWS = [], DESK_SUB = 'table', STRUCT_TREND = 'BULLISH', ACTIVE_TAB = 'flow';
 
 function switchTab(t, btn){
+  ACTIVE_TAB = t;
   document.querySelectorAll('.tab-btn').forEach(b=>b.classList.remove('active'));
   btn.classList.add('active');
   document.querySelectorAll('.view').forEach(v=>v.classList.remove('active'));
@@ -1314,7 +1405,7 @@ function buildStraddleSVG(pts, atm, state, diff){
   const mid = pts[Math.floor(pts.length / 2)].t;
   return `
     <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:6px;font-size:12px;margin-bottom:8px">
-      <span><strong>ATM ${atm}</strong> &nbsp; <b style="color:#0284c7">&#8213; Straddle: &#8377;${last.p}</b> &nbsp; <b style="color:#f97316">- - VWAP: &#8377;${last.v}</b> (${diff>0?'+':''}${diff}%)</span>
+      <span><strong>ATM ${atm}</strong> &nbsp; <b style="color:#0284c7">&#8213; Straddle: &#8377;<span id="liveChartStraddle">${last.p}</span></b> &nbsp; <b style="color:#f97316">- - VWAP: &#8377;${last.v}</b> (<span id="liveChartDiff">${diff>0?'+':''}${diff}%</span>)</span>
       <span class="tag ${isMelt?'t-fall':'t-up'}">${isMelt ? 'MELTING BELOW VWAP (Avoid Buying)' : 'ABOVE VWAP (Momentum Zone)'}</span>
     </div>
     <svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto;background:#f8fafc;border:1px solid #e2e8f0;border-radius:10px">
@@ -1355,7 +1446,10 @@ async function fetchDesk(userExp, force){
       ${miniSparkSVG(h.pts, h.op_chg)}
     </div>`).join('') + `</div>` : '';
 
-  const statsHtml = Object.entries(d.stats).map(([k,v]) => `<div class="stat-box"><div class="stat-lbl">${k}</div><div class="stat-val">${fmt(v)}</div></div>`).join('');
+  const statsHtml = Object.entries(d.stats).map(([k,v]) => {
+    const idAttr = k === 'Spot' ? 'id="statSpot"' : (k === 'Straddle' ? 'id="statStraddle"' : '');
+    return `<div class="stat-box"><div class="stat-lbl">${k}</div><div class="stat-val" ${idAttr}>${fmt(v)}</div></div>`;
+  }).join('');
   const rowsHtml = d.rows.map(r => `
     <tr class="${r[0]==d.atm?'atm-row':''}">
       <td>${r[0]}${r[0]==d.atm?' ATM':''}</td>
@@ -1370,8 +1464,8 @@ async function fetchDesk(userExp, force){
   document.getElementById('deskOut').innerHTML = `
     <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-bottom:4px">
       <h3 class="${vCls}" style="margin:0">${d.verdict} (Score: ${d.score})</h3>
-      <span class="tag ${sBadgeCls}">Straddle: ${d.straddle_state} (${d.straddle_diff>0?'+':''}${d.straddle_diff}%)</span>
-      <span style="font-size:11px;color:#64748b;margin-left:auto">Auto-recorded: ${d.at || ''}</span>
+      <span id="liveStraddleBadge" class="tag ${sBadgeCls}">Straddle: ${d.straddle_state} (${d.straddle_diff>0?'+':''}${d.straddle_diff}%)</span>
+      <span id="wsBadge" class="tag t-mid" style="margin-left:auto">Auto: ${d.at || ''}</span>
     </div>
     <p style="font-size:12.5px;color:#334155;margin:0 0 10px">${d.plan}</p>
     ${hwHtml}
@@ -1385,6 +1479,37 @@ async function fetchDesk(userExp, force){
       <tbody>${rowsHtml}</tbody>
     </table></div>
     <div id="deskChartBox" style="display:${DESK_SUB==='chart'?'block':'none'}">${chartHtml}</div>`;
+}
+
+// 1.5-second live tick updater (reads server WebSocket RAM, 0 REST calls)
+async function pollDeskTicks(){
+  if(ACTIVE_TAB !== 'desk') return;
+  const spotEl = document.getElementById('statSpot');
+  if(!spotEl) return;
+  const u = document.getElementById('deskSym').value.trim().toUpperCase() || 'NIFTY';
+  const exp = document.getElementById('deskExp').value || '';
+  try{
+    const r = await fetch(`/api/desk_ticks?u=${encodeURIComponent(u)}&exp=${encodeURIComponent(exp)}`);
+    const d = await r.json();
+    if(!d.ok) return;
+    if(d.spot != null) spotEl.innerText = fmt(d.spot);
+    const stEl = document.getElementById('statStraddle');
+    if(stEl && d.straddle != null) stEl.innerText = fmt(d.straddle);
+    const csEl = document.getElementById('liveChartStraddle');
+    if(csEl && d.straddle != null) csEl.innerText = d.straddle;
+    const cdEl = document.getElementById('liveChartDiff');
+    if(cdEl && d.straddle_diff != null) cdEl.innerText = `${d.straddle_diff>0?'+':''}${d.straddle_diff}%`;
+    const bEl = document.getElementById('liveStraddleBadge');
+    if(bEl && d.straddle_state){
+      bEl.className = 'tag ' + (d.straddle_diff <= -1.5 ? 't-fall' : (d.straddle_diff >= 1.5 ? 't-up' : 't-mid'));
+      bEl.innerText = `Straddle: ${d.straddle_state} (${d.straddle_diff>0?'+':''}${d.straddle_diff}%)`;
+    }
+    const wsEl = document.getElementById('wsBadge');
+    if(wsEl){
+      wsEl.className = 'tag ' + (d.ws ? 't-up' : 't-mid');
+      wsEl.innerText = d.ws ? `⚡ WS LIVE • ${d.at}` : `Auto: ${d.at}`;
+    }
+  }catch(e){}
 }
 
 async function runRadar(){
@@ -1517,6 +1642,7 @@ function drawStructureSVG(d){
 
 fetchFlow(false);
 setInterval(() => fetchFlow(false), 60000);
+setInterval(pollDeskTicks, 1500);
 </script>
 </body>
 </html>"""
