@@ -41,7 +41,10 @@ SECTOR = {s: k for k, v in {
 WEIGHT = {"Buying": 0.5, "Writing": -1, "Covering": 1, "Exit": -0.5}
 
 S = {"flow": [], "err": "", "at": "", "fno": {}, "fno_date": "", "nifty": 0.0}
-RADAR = {"running": False, "msg": "Click 'Run ML Radar' to start (takes ~2 min)", "data": None}
+RADAR = {"running": False, "msg": "Click 'Run ML Radar' to start", "data": None}
+STRUCT = {"running": False, "msg": "Click 'Scan Weekly Structure' to map all F&O stocks", "rows": [], "at": ""}
+DAILY_CACHE = {}   # (today, sym) -> daily candles (shared by ML Radar & Market Structure)
+WEEKLY_MAP = {}    # sym -> weekly zigzag data for instant 1-click 3H diagram
 TICKS = defaultdict(lambda: deque(maxlen=25))
 OR, DESK, STRADDLE_CACHE, HW_CACHE = {}, defaultdict(lambda: deque(maxlen=200)), {}, {}
 PATH, CONF, HOT, SINCE, BASE15 = {}, {}, {}, {}, {}
@@ -87,10 +90,11 @@ def get_redirect_uri():
 def api(path, **params):
     cfg = load_config()
     with LOCK:
+        # Strict 1.25s spacing = max 48 req/min (stays safely under Fyers 50 req/min limit)
         time.sleep(max(0, 1.25 - (time.time() - LAST[0])))
         LAST[0] = time.time()
     r = requests.get(
-        BASE + path, params=params, timeout=12,
+        BASE + path, params=params, timeout=14,
         headers={"Authorization": f"{cfg['app_id']}:{cfg['access_token']}", "User-Agent": UA}
     ).json()
     if r.get("s") != "ok":
@@ -111,14 +115,23 @@ def fno():
         S["fno"], S["fno_date"] = {k: v[1] for k, v in best.items()}, today()
     return S["fno"]
 
-def candles(sym, days, oi=False):
+def candles(sym, days, oi=False, res="D"):
     d = now()
     return api(
-        "/data/history", symbol=sym, resolution="D", date_format="1",
+        "/data/history", symbol=sym, resolution=res, date_format="1",
         range_from=(d - timedelta(days=days)).strftime("%Y-%m-%d"),
         range_to=d.strftime("%Y-%m-%d"), cont_flag="0" if oi else "1",
         oi_flag="1" if oi else "0"
     ).get("candles", [])
+
+def get_daily_cached(sym):
+    key = (today(), sym)
+    if key in DAILY_CACHE:
+        return DAILY_CACHE[key]
+    c = candles(f"NSE:{sym}-EQ", 365)
+    if c:
+        DAILY_CACHE[key] = c
+    return c
 
 def act(o):
     add, up = o.get("oich", 0) > 0, o.get("ltpch", 0) > 0
@@ -231,7 +244,7 @@ def confirm(rows):
         return (flagged, time.time() - HOT.get(s, 0) < 900, bool(r["sig"]), abs(r["score"] - 50))
     picks = []
     for side in (True, False):
-        picks += sorted((r for r in rows if (r["score"] >= 50) == side), key=rank, reverse=True)[:8]
+        picks += sorted((r for r in rows if (r["score"] >= 50) == side), key=rank, reverse=True)[:6]
     for r in picks:
         try:
             evaluate(r, rows)
@@ -240,12 +253,12 @@ def confirm(rows):
             S["err"] = f"{r['sym']}: {e}"
     done = {r["sym"] for r in picks}
     rest = sorted(r["sym"] for r in rows if r["sym"] not in done)
-    for k in range(min(12, len(rest))):
+    for k in range(min(8, len(rest))):
         try:
             fut_oi(rest[(ROT[0] + k) % len(rest)])
         except Exception:
             pass
-    ROT[0] += 12
+    ROT[0] += 8
 
 def scan():
     syms = sorted(fno())
@@ -343,7 +356,6 @@ def get_heavyweights(u):
         return []
     ckey = (today(), u)
     cached = HW_CACHE.get(ckey)
-    # Refresh quotes live, but cache 15m sparklines for 5 mins to save API calls
     sparks = cached["sparks"] if (cached and time.time() - cached["ts"] < 300) else {}
     if not sparks:
         td = today()
@@ -515,7 +527,7 @@ def radar_job():
         for n, s in enumerate(sorted(fut)):
             RADAR["msg"] = f"Reading 365D history: {n+1}/{len(fut)} ({s})"
             try:
-                c = candles(f"NSE:{s}-EQ", 365)
+                c = get_daily_cached(s)
                 if cut and c and datetime.fromtimestamp(c[-1][0], IST).strftime("%Y-%m-%d") == today():
                     c = c[:-1]
                 if len(c) >= 60:
@@ -594,6 +606,169 @@ def radar_job():
     finally:
         RADAR["running"] = False
 
+# ---------- 4. MARKET STRUCTURE (WEEKLY ZIGZAG + 3H ZIGZAG) ----------
+def resample_weekly(daily):
+    weeks = {}
+    for ts, o, h, l, cl, v in daily:
+        dt = datetime.fromtimestamp(ts, IST)
+        yk = dt.isocalendar()[:2]
+        if yk not in weeks:
+            weeks[yk] = [int(ts), float(o), float(h), float(l), float(cl), float(v)]
+        else:
+            w = weeks[yk]
+            w[2] = max(w[2], float(h))
+            w[3] = min(w[3], float(l))
+            w[4] = float(cl)
+            w[5] += float(v)
+    return [weeks[k] for k in sorted(weeks.keys())]
+
+def calc_zigzag(bars, mult=1.25):
+    if len(bars) < 6:
+        return []
+    trs = [bars[0][2] - bars[0][3]]
+    for i in range(1, len(bars)):
+        trs.append(max(bars[i][2] - bars[i][3], abs(bars[i][2] - bars[i-1][4]), abs(bars[i][3] - bars[i-1][4])))
+    atr = sum(trs[-14:]) / min(len(trs), 14)
+    thresh = max(atr * mult, bars[-1][4] * 0.015)
+
+    pivots = []
+    trend = 0
+    ext_i, ext_p = 0, bars[0][4]
+    for i in range(1, len(bars)):
+        hi, lo = bars[i][2], bars[i][3]
+        if trend == 0:
+            if hi - bars[0][3] >= thresh:
+                pivots.append({"i": 0, "ts": int(bars[0][0]), "p": round(bars[0][3], 2), "t": "L"})
+                trend, ext_i, ext_p = 1, i, hi
+            elif bars[0][2] - lo >= thresh:
+                pivots.append({"i": 0, "ts": int(bars[0][0]), "p": round(bars[0][2], 2), "t": "H"})
+                trend, ext_i, ext_p = -1, i, lo
+        elif trend == 1:
+            if hi >= ext_p:
+                ext_i, ext_p = i, hi
+            elif ext_p - lo >= thresh:
+                pivots.append({"i": ext_i, "ts": int(bars[ext_i][0]), "p": round(ext_p, 2), "t": "H"})
+                trend, ext_i, ext_p = -1, i, lo
+        else:
+            if lo <= ext_p:
+                ext_i, ext_p = i, lo
+            elif hi - ext_p >= thresh:
+                pivots.append({"i": ext_i, "ts": int(bars[ext_i][0]), "p": round(ext_p, 2), "t": "L"})
+                trend, ext_i, ext_p = 1, i, hi
+
+    if trend != 0:
+        pivots.append({"i": ext_i, "ts": int(bars[ext_i][0]), "p": round(ext_p, 2), "t": "H" if trend == 1 else "L"})
+    return pivots
+
+def analyze_weekly(sym, daily):
+    w_bars = resample_weekly(daily)
+    pivs = calc_zigzag(w_bars, mult=1.2)
+    if len(pivs) < 3:
+        return None
+    ltp = round(float(daily[-1][4]), 2)
+    highs = [p["p"] for p in pivs if p["t"] == "H"]
+    lows = [p["p"] for p in pivs if p["t"] == "L"]
+
+    # Determine Weekly Trend (BOS / HH-HL vs LH-LL)
+    bull_pts = (1 if (len(highs) >= 2 and highs[-1] > highs[-2]) else 0) + (1 if (len(lows) >= 2 and lows[-1] > lows[-2]) else 0)
+    bear_pts = (1 if (len(highs) >= 2 and highs[-1] < highs[-2]) else 0) + (1 if (len(lows) >= 2 and lows[-1] < lows[-2]) else 0)
+    if bull_pts > bear_pts:
+        trend = "BULLISH"
+    elif bear_pts > bull_pts:
+        trend = "BEARISH"
+    else:
+        trend = "BULLISH" if ltp >= (pivs[-2]["p"] + pivs[-1]["p"]) / 2 else "BEARISH"
+
+    # Latest leg direction -> RUN vs PULLBACK
+    last_up = pivs[-1]["p"] > pivs[-2]["p"]
+    wave = "RUN" if ((trend == "BULLISH" and last_up) or (trend == "BEARISH" and not last_up)) else "PULLBACK"
+
+    # W-RUN 50% EQ Line
+    if wave == "RUN":
+        run_a, run_b = pivs[-2]["p"], pivs[-1]["p"]
+    else:
+        run_a, run_b = (pivs[-3]["p"], pivs[-2]["p"]) if len(pivs) >= 3 else (pivs[-2]["p"], pivs[-1]["p"])
+    eq50 = round((run_a + run_b) / 2.0, 2)
+    if trend == "BULLISH":
+        zone = "DISCOUNT" if ltp <= eq50 else "PREMIUM"
+    else:
+        zone = "PREMIUM" if ltp >= eq50 else "DISCOUNT"
+
+    # Keep last 7 weekly pivots for clean diagram
+    show_pivs = pivs[-7:]
+    leg_start_ts = show_pivs[-2]["ts"]
+    info = {
+        "sym": sym, "sector": SECTOR.get(sym, "OTHER"), "ltp": ltp,
+        "trend": trend, "wave": wave, "eq50": eq50, "zone": zone,
+        "leg_start": datetime.fromtimestamp(leg_start_ts, IST).strftime("%d %b"),
+        "w_pivots": show_pivs, "leg_start_ts": leg_start_ts
+    }
+    WEEKLY_MAP[sym] = info
+    return {k: v for k, v in info.items() if k not in ("w_pivots", "leg_start_ts")}
+
+def structure_job():
+    try:
+        syms = sorted(fno())
+        rows = []
+        for n, s in enumerate(syms):
+            STRUCT["msg"] = f"Mapping Weekly Structure: {n+1}/{len(syms)} ({s})"
+            try:
+                c = get_daily_cached(s)
+                if len(c) >= 60:
+                    res = analyze_weekly(s, c)
+                    if res:
+                        rows.append(res)
+            except Exception:
+                pass
+        rows.sort(key=lambda x: (x["wave"] != "PULLBACK", x["zone"] != ("DISCOUNT" if x["trend"] == "BULLISH" else "PREMIUM"), x["sym"]))
+        STRUCT["rows"] = rows
+        STRUCT["at"] = now().strftime("%H:%M IST")
+        STRUCT["msg"] = f"Done: {len(rows)} stocks mapped ({STRUCT['at']})"
+    except Exception as e:
+        STRUCT["msg"] = f"Failed: {str(e)[:120]}"
+    finally:
+        STRUCT["running"] = False
+
+def get_structure_detail(sym):
+    w = WEEKLY_MAP.get(sym)
+    if not w:
+        c = get_daily_cached(sym)
+        if not c or len(c) < 60:
+            return {"error": f"Insufficient data for {sym}"}
+        analyze_weekly(sym, c)
+        w = WEEKLY_MAP.get(sym)
+    if not w:
+        return {"error": f"Unable to map weekly zigzag for {sym}"}
+
+    # Fetch 3H (180m) candles covering the latest Weekly leg
+    days_back = min(90, max(20, int((time.time() - w["leg_start_ts"]) / 86400) + 10))
+    c3h = candles(f"NSE:{sym}-EQ", days_back, res="180")
+    sub3h = [x for x in c3h if int(x[0]) >= w["leg_start_ts"] - 86400]
+    p3h = calc_zigzag(sub3h, mult=1.0) if len(sub3h) >= 5 else []
+
+    # Classify 3H Structure
+    h3 = [p["p"] for p in p3h if p["t"] == "H"]
+    l3 = [p["p"] for p in p3h if p["t"] == "L"]
+    st3 = "Developing"
+    if len(h3) >= 2 and len(l3) >= 2:
+        if h3[-1] > h3[-2] and l3[-1] > l3[-2]:
+            st3 = "3H HH-HL (Bullish)"
+        elif h3[-1] < h3[-2] and l3[-1] < l3[-2]:
+            st3 = "3H LH-LL (Bearish)"
+        elif h3[-1] > h3[-2] and l3[-1] <= l3[-2]:
+            st3 = "3H Bull ChoCh"
+        else:
+            st3 = "3H Bear ChoCh"
+    elif len(p3h) >= 2:
+        st3 = "3H Rising" if p3h[-1]["p"] > p3h[-2]["p"] else "3H Falling"
+
+    return {
+        "sym": sym, "ltp": w["ltp"], "trend": w["trend"], "wave": w["wave"],
+        "eq50": w["eq50"], "zone": w["zone"], "st3": st3,
+        "w_pivots": [{"ts": p["ts"], "p": p["p"], "t": p["t"], "d": datetime.fromtimestamp(p["ts"], IST).strftime("%d %b")} for p in w["w_pivots"]],
+        "h3_pivots": [{"ts": p["ts"], "p": p["p"], "t": p["t"]} for p in p3h]
+    }
+
 # ---------- ROUTES ----------
 @app.route("/health")
 def health():
@@ -661,13 +836,32 @@ def api_radar():
         threading.Thread(target=radar_job, daemon=True).start()
     return jsonify(RADAR)
 
+@app.route("/api/structure", methods=["GET", "POST"])
+def api_structure():
+    if request.method == "POST" and connected() and not STRUCT["running"]:
+        STRUCT.update(running=True, msg="Starting Weekly Structure Scan...")
+        threading.Thread(target=structure_job, daemon=True).start()
+    return jsonify(STRUCT)
+
+@app.route("/api/structure_detail")
+def api_structure_detail():
+    if not connected():
+        return jsonify(error="Fyers Login required")
+    sym = request.args.get("sym", "").strip().upper()
+    if not sym:
+        return jsonify(error="Symbol required")
+    try:
+        return jsonify(get_structure_detail(sym))
+    except Exception as e:
+        return jsonify(error=str(e)[:120])
+
 threading.Thread(target=poller, daemon=True).start()
 
 HTML_PAGE = """<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>QuantFlow Master v6.3</title>
+<title>QuantFlow Master v7.0</title>
 <style>
   *{box-sizing:border-box;font-family:system-ui,-apple-system,sans-serif}
   body{margin:0;background:#f4f6f9;color:#111827}
@@ -676,8 +870,8 @@ HTML_PAGE = """<!DOCTYPE html>
   .badge{font-size:11px;padding:4px 9px;border-radius:99px;font-weight:700}
   .ok{background:#16a34a;color:#fff}.off{background:#dc2626;color:#fff}
   nav{background:#fff;border-bottom:1px solid #e2e8f0;display:flex;gap:6px;padding:8px 10px;position:sticky;top:44px;z-index:15;overflow-x:auto;justify-content:flex-start}
-  @media(min-width:720px){nav{justify-content:center}}
-  .tab-btn{border:none;background:#f1f5f9;color:#334155;padding:8px 13px;border-radius:8px;font-weight:700;font-size:12.5px;cursor:pointer;white-space:nowrap}
+  @media(min-width:860px){nav{justify-content:center}}
+  .tab-btn{border:none;background:#f1f5f9;color:#334155;padding:8px 12px;border-radius:8px;font-weight:700;font-size:12.5px;cursor:pointer;white-space:nowrap}
   .tab-btn.active{background:#0284c7;color:#fff}
   .wrap{max-width:1180px;margin:0 auto;padding:12px}
   .card{background:#fff;border-radius:12px;padding:14px;box-shadow:0 1px 4px rgba(0,0,0,.07);margin-bottom:12px}
@@ -685,6 +879,7 @@ HTML_PAGE = """<!DOCTYPE html>
   .controls{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:10px}
   .btn{border:none;padding:7px 11px;border-radius:8px;font-weight:700;font-size:12px;cursor:pointer;background:#e2e8f0;color:#1e293b}
   .btn.active{background:#0f172a;color:#fff}
+  .btn.bull.active{background:#16a34a;color:#fff}.btn.bear.active{background:#dc2626;color:#fff}
   input[type=text],input[type=password],select{padding:7px 10px;border:1px solid #cbd5e1;border-radius:8px;font-size:13px;background:#fff}
   table{width:100%;border-collapse:collapse;font-size:12px}
   th{text-align:left;padding:8px 7px;background:#f8fafc;color:#475569;font-size:11px;text-transform:uppercase;border-bottom:1px solid #e2e8f0;white-space:nowrap}
@@ -706,7 +901,7 @@ HTML_PAGE = """<!DOCTYPE html>
 </head>
 <body>
 <header>
-  <div class="brand">Quant<span>Flow</span> v6.3</div>
+  <div class="brand">Quant<span>Flow</span> v7.0</div>
   <div style="display:flex;gap:8px;align-items:center">
     <span class="badge {{ 'ok' if connected else 'off' }}">{{ 'FYERS LIVE' if connected else 'NOT CONNECTED' }}</span>
     <button class="btn" style="padding:5px 9px" onclick="document.getElementById('loginBox').style.display='block'">Fyers Login</button>
@@ -718,6 +913,7 @@ HTML_PAGE = """<!DOCTYPE html>
   <button class="tab-btn" onclick="switchTab('desk',this)">📊 Option Pressure Desk</button>
   <button class="tab-btn" onclick="switchTab('radar',this)">🔮 ML Next Day Radar</button>
   <button class="tab-btn" onclick="switchTab('sector',this)">🧭 Sector Matrix</button>
+  <button class="tab-btn" onclick="switchTab('struct',this)">📐 Market Structure</button>
 </nav>
 
 <div class="wrap">
@@ -793,10 +989,50 @@ HTML_PAGE = """<!DOCTYPE html>
       </div>
     </div>
   </div>
+
+  <!-- TAB 5: MARKET STRUCTURE (WEEKLY + 3H ZIGZAG) -->
+  <div id="view-struct" class="view">
+    <div class="card">
+      <div class="controls" style="margin-bottom:6px">
+        <strong style="font-size:15px">📐 Market Structure (Weekly Trend + 3H Zigzag)</strong>
+        <button class="btn" style="background:#0284c7;color:#fff;margin-left:auto" onclick="runStruct()">Scan Weekly Structure</button>
+      </div>
+      <div id="structMsg" style="font-size:11.5px;color:#0284c7;font-weight:700;margin-bottom:10px">Click "Scan Weekly Structure" to map all F&O stocks (shares cache with ML Radar).</div>
+      <div class="controls">
+        <button class="btn bull active" onclick="setStructTrend('BULLISH',this)">🟢 Bullish (Weekly)</button>
+        <button class="btn bear" onclick="setStructTrend('BEARISH',this)">🔴 Bearish (Weekly)</button>
+        <button class="btn" onclick="setStructTrend('ALL',this)">All</button>
+        <select id="structWave" onchange="renderStruct()">
+          <option value="ALL">All Waves (RUN + Pullback)</option>
+          <option value="PULLBACK">Pullback Only</option>
+          <option value="RUN">RUN Only</option>
+        </select>
+        <input type="text" id="structSearch" placeholder="Search stock..." oninput="renderStruct()" style="width:130px;margin-left:auto">
+      </div>
+    </div>
+
+    <div id="structChartCard" class="card" style="display:none">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+        <strong id="structChartTitle" style="font-size:14px">Weekly + 3H Structure Diagram</strong>
+        <button class="btn" onclick="document.getElementById('structChartCard').style.display='none'">Close</button>
+      </div>
+      <div id="structChartBody"></div>
+    </div>
+
+    <div class="card">
+      <div style="font-size:11px;color:#64748b;margin-bottom:8px">Click any stock row to open its live <strong>Weekly (Black) + 3H (Red) Zigzag</strong> diagram.</div>
+      <div style="overflow-x:auto">
+        <table>
+          <thead><tr><th>Stock</th><th>Weekly Trend</th><th>Wave State</th><th>W-RUN 50% EQ</th><th>Zone</th><th>Leg Start</th><th>LTP</th></tr></thead>
+          <tbody id="structBody"><tr><td colspan="7" style="text-align:center;padding:20px;color:#64748b">Click "Scan Weekly Structure" above to load stocks...</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
 </div>
 
 <script>
-let FLOW_ROWS = [], SECTORS = [], DESK_SUB = 'table';
+let FLOW_ROWS = [], SECTORS = [], STRUCT_ROWS = [], DESK_SUB = 'table', STRUCT_TREND = 'BULLISH';
 
 function switchTab(t, btn){
   document.querySelectorAll('.tab-btn').forEach(b=>b.classList.remove('active'));
@@ -805,6 +1041,14 @@ function switchTab(t, btn){
   document.getElementById('view-'+t).classList.add('active');
   if(t === 'desk') fetchDesk(false);
   if(t === 'radar') pollRadar();
+  if(t === 'struct') pollStruct();
+}
+
+function setStructTrend(tr, btn){
+  STRUCT_TREND = tr;
+  document.querySelectorAll('#view-struct .controls:last-child .btn').forEach(b=>b.classList.remove('active'));
+  btn.classList.add('active');
+  renderStruct();
 }
 
 function setDeskSub(sub){
@@ -1022,6 +1266,103 @@ async function pollRadar(){
       </div>`).join('');
   }
   if(d.running) setTimeout(pollRadar, 4000);
+}
+
+// ---------- MARKET STRUCTURE JS ----------
+async function runStruct(){
+  await fetch('/api/structure', {method:'POST'});
+  pollStruct();
+}
+
+async function pollStruct(){
+  const r = await fetch('/api/structure');
+  const d = await r.json();
+  document.getElementById('structMsg').innerText = d.msg;
+  STRUCT_ROWS = d.rows || [];
+  renderStruct();
+  if(d.running) setTimeout(pollStruct, 4000);
+}
+
+function renderStruct(){
+  const wv = document.getElementById('structWave').value;
+  const q = document.getElementById('structSearch').value.trim().toUpperCase();
+  const list = STRUCT_ROWS.filter(x =>
+    (STRUCT_TREND === 'ALL' || x.trend === STRUCT_TREND) &&
+    (wv === 'ALL' || x.wave === wv) &&
+    (!q || x.sym.includes(q))
+  );
+  const tb = document.getElementById('structBody');
+  if(!list.length){
+    tb.innerHTML = `<tr><td colspan="7" style="text-align:center;padding:20px;color:#64748b">No stocks match this filter (or click "Scan Weekly Structure" above).</td></tr>`;
+    return;
+  }
+  tb.innerHTML = list.map(x => `
+    <tr style="cursor:pointer" onclick="openStructDetail('${x.sym}')">
+      <td><strong>${x.sym}</strong><div style="font-size:10px;color:#64748b">${x.sector}</div></td>
+      <td><span class="tag ${x.trend==='BULLISH'?'t-up':'t-fall'}">${x.trend}</span></td>
+      <td><span class="tag ${x.wave==='PULLBACK'?'t-warn':'t-mid'}">${x.wave}</span></td>
+      <td><strong>&#8377;${x.eq50}</strong></td>
+      <td><span class="tag ${x.zone==='DISCOUNT'?'t-up':'t-fall'}">${x.zone}</span></td>
+      <td style="color:#64748b">${x.leg_start}</td>
+      <td><strong>&#8377;${x.ltp}</strong></td>
+    </tr>`).join('');
+}
+
+async function openStructDetail(sym){
+  const card = document.getElementById('structChartCard');
+  card.style.display = 'block';
+  document.getElementById('structChartTitle').innerText = `Loading ${sym} Weekly + 3H Zigzag...`;
+  document.getElementById('structChartBody').innerHTML = '';
+  card.scrollIntoView({behavior:'smooth'});
+  const r = await fetch(`/api/structure_detail?sym=${encodeURIComponent(sym)}`);
+  const d = await r.json();
+  if(d.error){ document.getElementById('structChartTitle').innerText = d.error; return; }
+  document.getElementById('structChartTitle').innerHTML = `
+    <a class="sym-link" href="https://in.tradingview.com/chart/?symbol=NSE%3A${encodeURIComponent(d.sym)}" target="_blank">${d.sym} (TV)</a>
+    &nbsp;<span class="tag ${d.trend==='BULLISH'?'t-up':'t-fall'}">W: ${d.trend} (${d.wave})</span>
+    &nbsp;<span class="tag t-warn">${d.st3}</span>
+    &nbsp;<span class="tag ${d.zone==='DISCOUNT'?'t-up':'t-fall'}">${d.zone} | EQ &#8377;${d.eq50}</span>`;
+  document.getElementById('structChartBody').innerHTML = drawStructureSVG(d);
+}
+
+function drawStructureSVG(d){
+  const wp = d.w_pivots || [], hp = d.h3_pivots || [];
+  if(wp.length < 2) return '<p style="color:#64748b">Not enough pivot data.</p>';
+  const W = 640, H = 260, P = 42;
+  const allTs = [...wp.map(x=>x.ts), ...hp.map(x=>x.ts)];
+  const allP = [...wp.map(x=>x.p), ...hp.map(x=>x.p), d.eq50, d.ltp];
+  const minT = Math.min(...allTs), maxT = Math.max(...allTs, minT + 86400);
+  const minP = Math.min(...allP) * 0.985, maxP = Math.max(...allP) * 1.015;
+  const X = ts => P + ((ts - minT) / (maxT - minT)) * (W - 2*P);
+  const Y = p => H - P - ((p - minP) / Math.max(maxP - minP, 0.5)) * (H - 2*P);
+
+  const wLine = wp.map(x => `${X(x.ts).toFixed(1)},${Y(x.p).toFixed(1)}`).join(' ');
+  const hLine = hp.map(x => `${X(x.ts).toFixed(1)},${Y(x.p).toFixed(1)}`).join(' ');
+  const eqY = Y(d.eq50).toFixed(1);
+  const ltpY = Y(d.ltp).toFixed(1);
+
+  const wLabels = wp.map(x => `
+    <circle cx="${X(x.ts).toFixed(1)}" cy="${Y(x.p).toFixed(1)}" r="3.2" fill="#0f172a"/>
+    <text x="${X(x.ts).toFixed(1)}" y="${(Y(x.p) + (x.t==='H'?-7:13)).toFixed(1)}" text-anchor="middle" font-size="9.5" font-weight="700" fill="#0f172a">${x.p}</text>
+  `).join('');
+
+  return `
+    <div style="font-size:11px;color:#475569;margin-bottom:6px">
+      <b style="color:#0f172a">&#8213; Weekly Zigzag</b> &nbsp;&nbsp;
+      <b style="color:#dc2626">&#8213; 3H Zigzag (Latest W Leg)</b> &nbsp;&nbsp;
+      <b style="color:#0284c7">- - W-RUN 50% EQ (&#8377;${d.eq50})</b> &nbsp;&nbsp;
+      <span>LTP: <b>&#8377;${d.ltp}</b></span>
+    </div>
+    <svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto;background:#ffffff;border:1px solid #e2e8f0;border-radius:10px">
+      <line x1="${P}" y1="${eqY}" x2="${W-P}" y2="${eqY}" stroke="#0284c7" stroke-width="1.8" stroke-dasharray="6,4"/>
+      <text x="${W-P+4}" y="${Number(eqY)+3}" font-size="9.5" font-weight="700" fill="#0284c7">50% EQ</text>
+      <line x1="${P}" y1="${ltpY}" x2="${W-P}" y2="${ltpY}" stroke="#94a3b8" stroke-width="1" stroke-dasharray="2,3"/>
+      <polyline fill="none" stroke="#0f172a" stroke-width="2" points="${wLine}"/>
+      ${hp.length >= 2 ? `<polyline fill="none" stroke="#dc2626" stroke-width="1.6" points="${hLine}"/>` : ''}
+      ${wLabels}
+      <text x="${P}" y="${H-10}" font-size="10" fill="#64748b">${wp[0].d}</text>
+      <text x="${W-P-30}" y="${H-10}" font-size="10" fill="#64748b">${wp[wp.length-1].d}</text>
+    </svg>`;
 }
 
 fetchFlow(false);
