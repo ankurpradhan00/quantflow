@@ -1567,7 +1567,7 @@ def get_structure_detail(sym):
         "h3_pivots": p3h
     }
 
-# ---------- 6. DEEP-THINKING AI MARKET BRIEF (AUTO-DISCOVERY + LIVE SEARCH) ----------
+# ---------- 6. DEEP-THINKING AI MARKET BRIEF (AUTO-DISCOVERY + SAFE FALLBACK) ----------
 def build_ai_context():
     td = today()
     flow_rows = [merged(r) for r in S["flow"]] if S["flow"] else []
@@ -1636,10 +1636,9 @@ def discover_gemini_models(api_key):
             for m in r.json().get("models", []):
                 name = m.get("name", "").replace("models/", "")
                 methods = m.get("supportedGenerationMethods", [])
-                if "generateContent" in methods and "gemini" in name and not any(k in name for k in ("embedding", "aqa", "imagen", "veo", "tts", "audio", "lite")):
+                if "generateContent" in methods and "gemini" in name and not any(k in name for k in ("embedding", "aqa", "imagen", "image", "veo", "tts", "audio", "robotics", "computer")):
                     found.append(name)
-            # Prefer pro/flash latest models
-            found.sort(key=lambda x: ("pro" not in x and "flash" not in x, "3" not in x, "2.5" not in x, "2.0" not in x))
+            found.sort(key=lambda x: ("flash" not in x, "pro" not in x, "3" not in x, "2.5" not in x, "2.0" not in x))
             for fn in found[:6]:
                 if fn not in candidates:
                     candidates.append(fn)
@@ -1656,7 +1655,7 @@ def ai_brief_job():
         ctx = build_ai_context()
         prompt = (
             "You are an institutional NSE F&O & Index Options Quant Desk Strategist. "
-            "First, use Google Search to check today's latest Indian stock market cues (Gift Nifty, US/Asian cues, RBI/macro/sector catalysts, FII/DII flows). "
+            "First, use Google Search (if available) to check today's latest Indian stock market cues (Gift Nifty, US/Asian cues, RBI/macro/sector catalysts, FII/DII flows). "
             "Then deeply cross-analyze the live 6-tab QuantFlow data below—explicitly spotting CONFLUENCE and CONTRADICTIONS "
             "(e.g., PCR bullish vs Straddle melting below VWAP, or sector weak vs stock ML bullish).\n\n"
             f"LIVE 6-TAB DATA:\n{json.dumps(ctx)}\n\n"
@@ -1686,7 +1685,7 @@ def ai_brief_job():
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={api_key}"
             r = requests.post(url, json=body_search, timeout=55)
             mode_lbl = "Live Search"
-            if r.status_code == 400:
+            if r.status_code in (400, 429):
                 r = requests.post(url, json=body_plain, timeout=55)
                 mode_lbl = "6-Tab Analysis"
             if r.status_code == 200:
@@ -1921,7 +1920,7 @@ HTML_PAGE = """<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>QuantFlow Master v7.9.1</title>
+<title>QuantFlow Master v7.9.2</title>
 <style>
   *{box-sizing:border-box;font-family:system-ui,-apple-system,sans-serif}
   body{margin:0;background:#f4f6f9;color:#111827}
@@ -1966,7 +1965,7 @@ HTML_PAGE = """<!DOCTYPE html>
 </head>
 <body>
 <header>
-  <div class="brand">Quant<span>Flow</span> v7.9.1</div>
+  <div class="brand">Quant<span>Flow</span> v7.9.2</div>
   <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
     <button class="btn" style="background:#7c3aed;color:#fff;padding:5px 10px" onclick="toggleAiBrief()">&#129302; AI Brief</button>
     <span class="badge {{ 'ok' if connected else 'off' }}">{{ 'FYERS LIVE' if connected else 'NOT CONNECTED' }}</span>
