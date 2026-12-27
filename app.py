@@ -135,8 +135,9 @@ def require_access():
         return
     if is_admin():
         return
-    # Admin-only actions blocked for shared guests
     if request.path in ("/save_keys", "/api/toggle_share", "/api/train_intra_ml"):
+        return jsonify(error="Admin only."), 403
+    if request.path == "/api/ai_brief" and request.method == "POST":
         return jsonify(error="Admin only."), 403
     if SHARE_STATE["on"]:
         return
@@ -1566,7 +1567,7 @@ def get_structure_detail(sym):
         "h3_pivots": p3h
     }
 
-# ---------- 6. DEEP-THINKING AI MARKET BRIEF (GEMINI 2.5 PRO / FLASH + LIVE SEARCH) ----------
+# ---------- 6. DEEP-THINKING AI MARKET BRIEF (AUTO-DISCOVERY + LIVE SEARCH) ----------
 def build_ai_context():
     td = today()
     flow_rows = [merged(r) for r in S["flow"]] if S["flow"] else []
@@ -1626,6 +1627,26 @@ def build_ai_context():
         "weekly_structure": struct_ctx
     }
 
+def discover_gemini_models(api_key):
+    candidates = ["gemini-3-flash-preview", "gemini-2.0-flash", "gemini-flash-latest"]
+    try:
+        r = requests.get(f"https://generativelanguage.googleapis.com/v1beta/models?key={api_key}", timeout=12)
+        if r.status_code == 200:
+            found = []
+            for m in r.json().get("models", []):
+                name = m.get("name", "").replace("models/", "")
+                methods = m.get("supportedGenerationMethods", [])
+                if "generateContent" in methods and "gemini" in name and not any(k in name for k in ("embedding", "aqa", "imagen", "veo", "tts", "audio", "lite")):
+                    found.append(name)
+            # Prefer pro/flash latest models
+            found.sort(key=lambda x: ("pro" not in x and "flash" not in x, "3" not in x, "2.5" not in x, "2.0" not in x))
+            for fn in found[:6]:
+                if fn not in candidates:
+                    candidates.append(fn)
+    except Exception:
+        pass
+    return candidates
+
 def ai_brief_job():
     try:
         api_key = os.environ.get("GEMINI_API_KEY", "").strip()
@@ -1648,20 +1669,26 @@ def ai_brief_job():
             "Keep it crisp (under 240 words). No disclaimers or generic gyaan."
         )
 
-        body = {
+        body_search = {
             "contents": [{"parts": [{"text": prompt}]}],
             "tools": [{"google_search": {}}],
-            "generationConfig": {
-                "temperature": 0.4,
-                "thinkingConfig": {"thinkingBudget": 2048}
-            }
+            "generationConfig": {"temperature": 0.4}
+        }
+        body_plain = {
+            "contents": [{"parts": [{"text": prompt}]}],
+            "generationConfig": {"temperature": 0.4}
         }
 
+        models_to_try = discover_gemini_models(api_key)
         last_err = ""
-        for model_name in ("gemini-2.5-pro", "gemini-2.5-flash"):
-            AI_BRIEF["msg"] = f"Deep Thinking ({model_name}) across 6 tabs + live news..."
+        for model_name in models_to_try:
+            AI_BRIEF["msg"] = f"Analyzing ({model_name}) across 6 tabs + live news..."
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={api_key}"
-            r = requests.post(url, json=body, timeout=55)
+            r = requests.post(url, json=body_search, timeout=55)
+            mode_lbl = "Live Search"
+            if r.status_code == 400:
+                r = requests.post(url, json=body_plain, timeout=55)
+                mode_lbl = "6-Tab Analysis"
             if r.status_code == 200:
                 j = r.json()
                 parts = j.get("candidates", [{}])[0].get("content", {}).get("parts", [])
@@ -1670,7 +1697,7 @@ def ai_brief_job():
                     AI_BRIEF["text"] = txt
                     AI_BRIEF["model"] = model_name
                     AI_BRIEF["at"] = now().strftime("%H:%M:%S IST")
-                    AI_BRIEF["msg"] = f"Done • {model_name} (Deep Thinking + Live Search) • {AI_BRIEF['at']}"
+                    AI_BRIEF["msg"] = f"Done • {model_name} ({mode_lbl}) • {AI_BRIEF['at']}"
                     return
             else:
                 last_err = f"{model_name}: {r.status_code} {r.text[:100]}"
@@ -1767,9 +1794,12 @@ def callback():
 
 @app.route("/api/ai_brief", methods=["GET", "POST"])
 def api_ai_brief():
-    if request.method == "POST" and not AI_BRIEF["running"]:
-        AI_BRIEF.update(running=True, msg="Starting Deep Thinking across 6 tabs + live news...")
-        threading.Thread(target=ai_brief_job, daemon=True).start()
+    if request.method == "POST":
+        if not is_admin():
+            return jsonify(error="Admin only"), 403
+        if not AI_BRIEF["running"]:
+            AI_BRIEF.update(running=True, msg="Starting Deep Analysis across 6 tabs + live news...")
+            threading.Thread(target=ai_brief_job, daemon=True).start()
     return jsonify(AI_BRIEF)
 
 @app.route("/api/flow")
@@ -1891,7 +1921,7 @@ HTML_PAGE = """<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>QuantFlow Master v7.9</title>
+<title>QuantFlow Master v7.9.1</title>
 <style>
   *{box-sizing:border-box;font-family:system-ui,-apple-system,sans-serif}
   body{margin:0;background:#f4f6f9;color:#111827}
@@ -1936,7 +1966,7 @@ HTML_PAGE = """<!DOCTYPE html>
 </head>
 <body>
 <header>
-  <div class="brand">Quant<span>Flow</span> v7.9</div>
+  <div class="brand">Quant<span>Flow</span> v7.9.1</div>
   <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
     <button class="btn" style="background:#7c3aed;color:#fff;padding:5px 10px" onclick="toggleAiBrief()">&#129302; AI Brief</button>
     <span class="badge {{ 'ok' if connected else 'off' }}">{{ 'FYERS LIVE' if connected else 'NOT CONNECTED' }}</span>
@@ -1972,7 +2002,7 @@ HTML_PAGE = """<!DOCTYPE html>
         <div id="aiBriefMsg" style="font-size:11.5px;color:#93c5fd;margin-top:2px">Click 'Run Deep Analysis' to synthesize all 6 tabs + today's news.</div>
       </div>
       <div style="display:flex;gap:6px">
-        <button class="btn" style="background:#0284c7;color:#fff" onclick="runAiBrief()">&#9889; Run Deep Analysis</button>
+        {% if admin %}<button class="btn" style="background:#0284c7;color:#fff" onclick="runAiBrief()">&#9889; Run Deep Analysis</button>{% endif %}
         <button class="btn" style="background:#334155;color:#fff" onclick="document.getElementById('aiBriefBox').style.display='none'">Close</button>
       </div>
     </div>
@@ -2136,7 +2166,8 @@ function toggleAiBrief(){
 
 async function runAiBrief(){
   document.getElementById('aiBriefBox').style.display = 'block';
-  await fetch('/api/ai_brief', {method:'POST'});
+  const r = await fetch('/api/ai_brief', {method:'POST'});
+  if(r.status === 403){ document.getElementById('aiBriefMsg').innerText = 'Admin login required to run new AI brief.'; return; }
   pollAiBrief();
 }
 
