@@ -11,13 +11,16 @@ except Exception:
     data_ws = None
 
 try:
-    from sklearn.ensemble import HistGradientBoostingClassifier
+    from sklearn.ensemble import HistGradientBoostingClassifier, ExtraTreesClassifier
+    from sklearn.mixture import GaussianMixture
+    from sklearn.linear_model import LogisticRegression
+    from sklearn.preprocessing import StandardScaler
 except Exception:
-    HistGradientBoostingClassifier = None
+    HistGradientBoostingClassifier = ExtraTreesClassifier = GaussianMixture = LogisticRegression = StandardScaler = None
 
 app = Flask(__name__)
 APP_PASSWORD = os.environ.get("APP_PASSWORD", "").strip()
-app.secret_key = hashlib.sha256((APP_PASSWORD + "quantflow_v79_secret").encode()).hexdigest()
+app.secret_key = hashlib.sha256((APP_PASSWORD + "quantflow_v84_secret").encode()).hexdigest()
 
 CONFIG_FILE = "fyers_config.json"
 FLOW_LOG_FILE = "flow_signals_log.json"
@@ -60,9 +63,9 @@ SECTOR = {s: k for k, v in {
 
 WEIGHT = {"Buying": 0.5, "Writing": -1, "Covering": 1, "Exit": -0.5}
 
-S = {"flow": [], "err": "", "at": "", "fno": {}, "fno_date": "", "nifty": 0.0}
-RADAR = {"running": False, "msg": "Auto-runs at 3:35 PM IST (or click Run ML Radar)", "data": None}
-STRUCT = {"running": False, "msg": "Auto-runs at 3:35 PM IST (or click Scan Weekly Structure)", "rows": [], "at": ""}
+S = {"flow": [], "err": "", "at": "", "fno": {}, "idx_fut": {}, "fno_date": "", "nifty": 0.0}
+RADAR = {"running": False, "msg": "Triple-Barrier ML Radar: Auto-runs at 3:35 PM IST (or click Run ML Radar)", "data": None}
+STRUCT = {"running": False, "msg": "Auto-runs at 3:35 PM IST (or click Scan Weekly + 3H Structure)", "rows": [], "at": ""}
 REV = {
     "running": False, "msg": "2-Day Option Reversal Sniper (Meta-ML + Absorption + Weekly Context)",
     "mode": "IDLE", "at": "", "bull": [], "bear": [], "bull_hr": "", "bear_hr": ""
@@ -73,9 +76,19 @@ INTRA_ML = {
     "msg": "9:30-10:00 ML Sniper: Click 'Train 9:30 ML' (auto-trains 08:45 AM / EOD)",
     "up_hr": "", "dn_hr": "", "prev_ctx": {}
 }
+REGIME = {
+    "running": False, "at": "",
+    "msg": "GMM Regime ML + 3-Model Ensemble Squeeze ML: Click 'Scan Regime & Squeeze' (auto-runs 3:35 PM IST).",
+    "regime": None, "squeezes": [], "sq_hr": ""
+}
 AI_BRIEF = {
     "running": False, "text": "", "at": "", "model": "",
-    "msg": "Click 'Run Deep Analysis' for 6-tab confluence + live news brief."
+    "msg": "Click 'Run Deep Analysis' for 7-tab confluence + live news brief."
+}
+OF_STATE = {
+    "sym": "", "fyers_sym": "", "ticks": deque(maxlen=90), "alerts": deque(maxlen=25),
+    "net_delta": 0, "iceberg_cnt": 0, "abs_cnt": 0, "last_vol": None, "last_ltp": None,
+    "level_exec": defaultdict(float), "last_ice_ts": defaultdict(float)
 }
 FLOW_LOG = {"session_date": "", "items": {}}
 FLOW_LOG_LOCK = threading.Lock()
@@ -83,6 +96,7 @@ SHARE_STATE = {"on": False}
 LIVE_OHLC = {}
 DAILY_CACHE = {}
 WEEKLY_MAP = {}
+M15_CACHE = {}
 DESK_CACHE = {}
 EOD_DONE = {"date": ""}
 TICKS = defaultdict(lambda: deque(maxlen=25))
@@ -355,15 +369,21 @@ def api(path, **params):
 def fno():
     if S["fno_date"] != today() or not S["fno"]:
         txt = requests.get("https://public.fyers.in/sym_details/NSE_FO.csv", headers={"User-Agent": UA}, timeout=20).text
-        best = {}
+        best, idx_best = {}, {}
         mon = "JAN FEB MAR APR MAY JUN JUL AUG SEP OCT NOV DEC".split()
         for full, base, yy, mm in re.findall(r"(NSE:([A-Z0-9&-]+?)(\d\d)([A-Z]{3})FUT)", txt):
-            if "NIFTY" in base or mm not in mon:
+            if mm not in mon:
                 continue
             key = (int(yy), mon.index(mm))
-            if base not in best or key < best[base][0]:
-                best[base] = (key, full)
-        S["fno"], S["fno_date"] = {k: v[1] for k, v in best.items()}, today()
+            if base in ("NIFTY", "BANKNIFTY", "FINNIFTY"):
+                if base not in idx_best or key < idx_best[base][0]:
+                    idx_best[base] = (key, full)
+            elif "NIFTY" not in base:
+                if base not in best or key < best[base][0]:
+                    best[base] = (key, full)
+        S["fno"] = {k: v[1] for k, v in best.items()}
+        S["idx_fut"] = {k: v[1] for k, v in idx_best.items()}
+        S["fno_date"] = today()
     return S["fno"]
 
 def candles(sym, days, oi=False, res="D"):
@@ -388,7 +408,7 @@ def act(o):
     add, up = o.get("oich", 0) > 0, o.get("ltpch", 0) > 0
     return ("Buying" if up else "Writing") if add else ("Covering" if up else "Exit")
 
-# ---------- 1A. 9:30-10:00 AM INTRADAY ML SNIPER ----------
+# ---------- 1A. 9:30-10:00 AM INTRADAY ML SNIPER (UNTOUCHED) ----------
 def train_intraday_ml():
     try:
         if HistGradientBoostingClassifier is None:
@@ -543,7 +563,7 @@ def score_intraday_ml(sym, op, hi, lo, lp, vol, atp, mins):
     pd_ = float(INTRA_ML["dn_clf"].predict_proba(f)[0, 1])
     return round(pu * 100, 1), round(pd_ * 100, 1)
 
-# ---------- 1B. INTRADAY FLOW + 10-POINT CONFIRMATION + PERSISTENT LOG ----------
+# ---------- 1B. INTRADAY 10-POINT FLOW (UNTOUCHED) ----------
 def path_stats(s, h, above):
     n, a = PATH.get((today(), s), (0, 0))
     n, a = n + 1, a + above
@@ -552,13 +572,25 @@ def path_stats(s, h, above):
     path = sum(abs(y - x) for x, y in zip(px, px[1:]))
     return {"vwap_frac": a / n, "er": (px[-1] - px[0]) / path if len(px) >= 6 and path else 0}
 
+def is_weekly_aligned(sym, d):
+    w = WEEKLY_MAP.get(sym)
+    if not w:
+        return False
+    if d == 1:
+        return w["trend"] == "BULLISH" and (w["zone"] == "DISCOUNT" or w["wave"] == "RUN")
+    return w["trend"] == "BEARISH" and (w["zone"] == "PREMIUM" or w["wave"] == "RUN")
+
 def merged(r):
     res = dict(r)
     c = CONF.get(r["sym"])
     if c and time.time() - c["ts"] <= 360:
         v = dict(c["view"])
+        d = res.get("ml_dir") or (1 if res["score"] >= 50 else -1)
         if res.get("ml_prob") and res["ml_prob"] >= 55 and (v.get("checks") or 0) >= 6:
-            v["sig"] = "ML + FLOW SNIPER " + ("UP" if res.get("ml_dir") == 1 else "FALL")
+            if is_weekly_aligned(res["sym"], d):
+                v["sig"] = "⭐ A+ SNIPER " + ("UP" if d == 1 else "FALL")
+            else:
+                v["sig"] = "ML + FLOW SNIPER " + ("UP" if d == 1 else "FALL")
         else:
             v["sig"] = v["sig"] or res["sig"]
         res.update(v)
@@ -630,18 +662,21 @@ def evaluate(r, rows):
         "vs Nifty": d * r["rs"] >= 0.5,
         "Volume": rvol >= 1.3,
         "Sector": len(peers) >= 3 and sum(peers) / len(peers) >= 0.7,
-        "Fresh OI": d * r["chg"] > 0 and oi >= 0.5,
+        "Fresh OI": d * r["chg"] > 0 and 0.5 <= oi <= 25.0,
         "OI 15m": oi15 is not None and oi15 >= 0.3,
         "Options": d * bias >= 0.15,
     }
     n, sig = sum(checks.values()), r["sig"]
     if r.get("ml_prob") and r["ml_prob"] >= 55 and n >= 6:
-        sig = "ML + FLOW SNIPER " + ("UP" if r.get("ml_dir") == 1 else "FALL")
+        if is_weekly_aligned(s, d):
+            sig = "⭐ A+ SNIPER " + ("UP" if r.get("ml_dir") == 1 else "FALL")
+        else:
+            sig = "ML + FLOW SNIPER " + ("UP" if r.get("ml_dir") == 1 else "FALL")
         SINCE.setdefault((today(), s, d), now().strftime("%H:%M"))
     elif all(checks[k] for k in ("VWAP", "ORB", "Fresh OI", "Options")) and n >= 7:
         sig = "ONE-WAY " + ("UP" if d == 1 else "FALL")
         SINCE.setdefault((today(), s, d), now().strftime("%H:%M"))
-    elif d * r["chg"] > 0 and oi <= -0.5 and n >= 4:
+    elif d * r["chg"] > 0 and -25.0 <= oi <= -0.5 and n >= 4:
         sig = "SHORT COVERING RISE" if d == 1 else "LONG UNWINDING FALL"
     elif not sig and held and n >= 5:
         sig = "BUILDING " + word
@@ -735,7 +770,7 @@ def scan():
                 ml_prob, ml_dir = ml_dn, -1
 
         sig = ""
-        if ml_prob is not None and ml_prob >= 55:
+        if ml_prob is not None and ml_prob >= 55 and (ml_dir * rs >= -0.2):
             sig = "ML EARLY UP" if ml_dir == 1 else "ML EARLY FALL"
         elif score >= 78 and eff > 0.55 and hold >= 0.85:
             sig = "EARLY RISE"
@@ -938,7 +973,7 @@ def record_all_indices():
         except Exception:
             pass
 
-# ---------- 3. ML NEXT DAY RADAR (AUTO-CHAMPION: LOGISTIC VS GBOOST ON 40D BACKTEST) ----------
+# ---------- 3. ML NEXT DAY RADAR (TRIPLE-BARRIER + EDGE FILTER + ROLLOVER-SAFE OI) ----------
 def features(c):
     a = np.array(c, float)
     ts, o, h, l, cl, v = a[:, :6].T
@@ -959,8 +994,20 @@ def features(c):
             (cl[i]-h[i-20:i].max())/atr, (cl[i]-l[i-20:i].min())/atr, (cl[i]-ema[i])/atr,
             float(l[i] < lo5 < cl[i]), float(h[i] > hi5 > cl[i]), clv * rv
         ]
-        y = cl[i+1] / cl[i] - 1 if i + 1 < len(cl) else np.nan
-        out.append((int(ts[i]), f, y, h[i], l[i], cl[i]))
+        y_ret = cl[i+1] / cl[i] - 1 if i + 1 < len(cl) else np.nan
+        tb_up = tb_dn = np.nan
+        if i + 2 < len(cl):
+            u_tgt, u_sl = cl[i] + 1.5 * atr, cl[i] - 1.0 * atr
+            d_tgt, d_sl = cl[i] - 1.5 * atr, cl[i] + 1.0 * atr
+            tb_up = 0
+            for k in (1, 2):
+                if l[i+k] <= u_sl: tb_up = 0; break
+                if h[i+k] >= u_tgt: tb_up = 1; break
+            tb_dn = 0
+            for k in (1, 2):
+                if h[i+k] >= d_sl: tb_dn = 0; break
+                if l[i+k] <= d_tgt: tb_dn = 1; break
+        out.append((int(ts[i]), f, y_ret, tb_up, tb_dn, h[i], l[i], cl[i], atr))
     return out
 
 def radar_job():
@@ -973,67 +1020,77 @@ def radar_job():
                 if cut and c and datetime.fromtimestamp(c[-1][0], IST).strftime("%Y-%m-%d") == today():
                     c = c[:-1]
                 if len(c) >= 60:
-                    for d, f, y, hi, lo, cl in features(c):
-                        days[d].append((s, f, y, hi, lo, cl))
+                    for d, f, yr, tbu, tbd, hi, lo, cl, atr in features(c):
+                        days[d].append((s, f, yr, tbu, tbd, hi, lo, cl, atr))
             except Exception:
                 pass
-        RADAR["msg"] = "Auto-Champion: Training Logistic Regression..."
+        RADAR["msg"] = "Triple-Barrier ML: Training Bull & Bear Champions..."
         data = {}
         for d in sorted(days):
             if len(days[d]) < 50:
                 continue
             X = np.array([r[1] for r in days[d]])
             X[:, :2] -= np.median(X[:, :2], axis=0)
-            y = np.array([r[2] for r in days[d]])
-            data[d] = (X, y - np.median(y), days[d])
+            yr = np.array([r[2] for r in days[d]])
+            tbu = np.array([r[3] for r in days[d]])
+            tbd = np.array([r[4] for r in days[d]])
+            data[d] = (X, yr - np.nanmedian(yr), tbu, tbd, days[d])
         keys = sorted(data)
-        lab = keys[:-1]
+        lab = [d for d in keys[:-2] if not np.isnan(data[d][2]).all()]
         train, test = lab[:-40], lab[-40:]
-        X = np.vstack([data[d][0] for d in train])
-        Y = (np.concatenate([data[d][1] for d in train]) > 0).astype(int)
+        X_tr = np.vstack([data[d][0] for d in train])
+        Yu_tr = np.concatenate([data[d][2] for d in train]).astype(int)
+        Yd_tr = np.concatenate([data[d][3] for d in train]).astype(int)
 
-        mu, sd = X.mean(0), X.std(0) + 1e-9
-        Z = np.c_[np.ones(len(X)), np.clip((X - mu) / sd, -4, 4)]
-        w = np.zeros(Z.shape[1])
-        for _ in range(500):
-            p = 1 / (1 + np.exp(-Z @ w))
-            w -= 0.3 * (Z.T @ (p - Y) / len(Y) + 0.01 * w)
-        prob_lr = lambda M: 1 / (1 + np.exp(-np.c_[np.ones(len(M)), np.clip((M - mu) / sd, -4, 4)] @ w))
+        def fit_lr(X, Y):
+            mu, sd = X.mean(0), X.std(0) + 1e-9
+            Z = np.c_[np.ones(len(X)), np.clip((X - mu) / sd, -4, 4)]
+            w = np.zeros(Z.shape[1])
+            for _ in range(450):
+                p = 1 / (1 + np.exp(-Z @ w))
+                w -= 0.3 * (Z.T @ (p - Y) / len(Y) + 0.01 * w)
+            return lambda M: 1 / (1 + np.exp(-np.c_[np.ones(len(M)), np.clip((M - mu) / sd, -4, 4)] @ w))
 
-        def eval_model(fn):
-            h, e = {1: [], -1: []}, {1: [], -1: []}
+        def eval_side(fn, side_idx, sgn):
+            hits, edges = [], []
             for d in test:
-                order = np.argsort(fn(data[d][0]))
-                for side, idx in ((1, order[-5:]), (-1, order[:5])):
-                    ex = side * data[d][1][idx]
-                    h[side] += list(ex > 0)
-                    e[side] += list(ex)
-            return float(np.mean(h[1] + h[-1])), h, e
+                p = fn(data[d][0])
+                idx = np.argsort(p)[-5:]
+                hits += list(data[d][side_idx][idx] == 1)
+                edges += list(sgn * data[d][1][idx])
+            return float(np.mean(hits)), float(np.mean(edges))
 
-        lr_score, hit, edge = eval_model(prob_lr)
-        champ_name, prob = "Logistic", prob_lr
+        lr_u, lr_d = fit_lr(X_tr, Yu_tr), fit_lr(X_tr, Yd_tr)
+        hr_u, ed_u = eval_side(lr_u, 2, 1)
+        hr_d, ed_d = eval_side(lr_d, 3, -1)
+        fn_u, fn_d, name_u, name_d = lr_u, lr_d, "Logistic", "Logistic"
 
         if HistGradientBoostingClassifier is not None:
-            RADAR["msg"] = "Auto-Champion: Testing GBoost vs Logistic on 40D..."
-            gb = HistGradientBoostingClassifier(
-                max_iter=60, max_depth=3, learning_rate=0.05, min_samples_leaf=30, random_state=42
-            )
-            gb.fit(X, Y)
-            prob_gb = lambda M: gb.predict_proba(M)[:, 1]
-            gb_score, hit_gb, edge_gb = eval_model(prob_gb)
-            if gb_score > lr_score:
-                champ_name, prob, hit, edge = "GBoost", prob_gb, hit_gb, edge_gb
+            RADAR["msg"] = "Triple-Barrier ML: Testing GBoost vs Logistic on 40D..."
+            gb_u = HistGradientBoostingClassifier(max_iter=65, max_depth=3, learning_rate=0.05, min_samples_leaf=25, random_state=42).fit(X_tr, Yu_tr)
+            gb_d = HistGradientBoostingClassifier(max_iter=65, max_depth=3, learning_rate=0.05, min_samples_leaf=25, random_state=42).fit(X_tr, Yd_tr)
+            f_gbu = lambda M: gb_u.predict_proba(M)[:, 1]
+            f_gbd = lambda M: gb_d.predict_proba(M)[:, 1]
+            gh_u, ge_u = eval_side(f_gbu, 2, 1)
+            gh_d, ge_d = eval_side(f_gbd, 3, -1)
+            if gh_u > hr_u:
+                fn_u, hr_u, ed_u, name_u = f_gbu, gh_u, ge_u, "GBoost"
+            if gh_d > hr_d:
+                fn_d, hr_d, ed_d, name_d = f_gbd, gh_d, ge_d, "GBoost"
 
-        Xl, _, rows = data[keys[-1]]
-        P = prob(Xl)
-        order = np.argsort(P)
+        Xl, _, _, _, rows = data[keys[-1]]
+        Pu, Pd = fn_u(Xl), fn_d(Xl)
         res = {}
-        for name, side, idx in (("bull", 1, order[::-1][:12]), ("bear", -1, order[:12])):
+        for name, side, P, hr, ed, cname in (
+            ("bull", 1, Pu, hr_u, ed_u, name_u),
+            ("bear", -1, Pd, hr_d, ed_d, name_d)
+        ):
+            idx = np.argsort(P)[::-1][:12]
             picks = []
             for j in idx:
-                s, f, _, hi, lo, cl = rows[j]
+                s, f, _, _, _, hi, lo, cl, atr = rows[j]
                 x = Xl[j]
-                RADAR["msg"] = f"Checking Futures OI: {s}"
+                RADAR["msg"] = f"Checking Rollover-Safe Futures OI: {s}"
                 votes = []
                 if side * x[8] > 0 and side * x[1] > 0: votes.append("Trend")
                 if (side == 1 and x[6] > -0.5) or (side == -1 and x[7] < 0.5): votes.append("Breakout")
@@ -1044,24 +1101,27 @@ def radar_job():
                 try:
                     c = candles(fut[s], 12, oi=True)
                     if len(c) >= 2 and c[-2][6]:
-                        oi = round((c[-1][6] / c[-2][6] - 1) * 100, 2)
-                        if oi > 0.5 and side * (c[-1][4] - c[-2][4]) > 0:
-                            votes.append("OI Buildup")
+                        raw_oi = round((c[-1][6] / c[-2][6] - 1) * 100, 2)
+                        if abs(raw_oi) <= 25.0:
+                            oi = raw_oi
+                            if oi > 0.5 and side * (c[-1][4] - c[-2][4]) > 0:
+                                votes.append("OI Buildup")
                 except Exception:
                     pass
-                pr = float(P[j]) if side == 1 else 1 - float(P[j])
+                pr = float(P[j])
                 picks.append({
                     "sym": s, "prob": round(pr * 100, 1), "votes": ", ".join(votes),
                     "oi": oi, "trigger": round(hi if side == 1 else lo, 2),
-                    "close": round(cl, 2), "rank": pr + 0.01 * len(votes)
+                    "close": round(cl, 2), "rank": pr + 0.015 * len(votes)
                 })
             res[name] = sorted(picks, key=lambda r: r["rank"], reverse=True)[:5]
+            low_edge = (ed * 100 < 0.20) or (hr * 100 < 35)
+            badge = "⚠️ LOW EDGE (Caution)" if low_edge else "✅ ACTIVE EDGE"
             res[name + "_test"] = (
-                f"[{champ_name} Won] Last {len(test)} days backtest: Hit rate {100*np.mean(hit[side]):.0f}%, "
-                f"Avg edge {100*np.mean(edge[side]):.2f}% per pick"
+                f"[{cname} • Triple-Barrier 1.5R] {badge} • 40D Hit: {100*hr:.0f}%, Avg Edge: {100*ed:.2f}%"
             )
         res["date"] = datetime.fromtimestamp(keys[-1], IST).strftime("%d %b %Y")
-        RADAR["data"], RADAR["msg"] = res, f"Done • Champion: {champ_name} ({now().strftime('%H:%M IST')})"
+        RADAR["data"], RADAR["msg"] = res, f"Done • Triple-Barrier ML ({now().strftime('%H:%M IST')})"
     except Exception as e:
         RADAR["msg"] = f"Failed: {str(e)[:120]}"
     finally:
@@ -1286,11 +1346,12 @@ def rev_scan_job(force_retrain=False, lock_eod=False):
             for item in arr:
                 try:
                     oi_val, _ = fut_oi(item["sym"])
-                    item["oi"] = round(oi_val, 2)
-                    if side_lbl == "BULL":
-                        item["oi_tag"] = "SHORT COVERING" if oi_val <= -0.5 else ("FRESH LONGS" if oi_val >= 0.5 else "NEUTRAL")
-                    else:
-                        item["oi_tag"] = "LONG UNWINDING" if oi_val <= -0.5 else ("FRESH SHORTS" if oi_val >= 0.5 else "NEUTRAL")
+                    if abs(oi_val) <= 25.0:
+                        item["oi"] = round(oi_val, 2)
+                        if side_lbl == "BULL":
+                            item["oi_tag"] = "SHORT COVERING" if oi_val <= -0.5 else ("FRESH LONGS" if oi_val >= 0.5 else "NEUTRAL")
+                        else:
+                            item["oi_tag"] = "LONG UNWINDING" if oi_val <= -0.5 else ("FRESH SHORTS" if oi_val >= 0.5 else "NEUTRAL")
                 except Exception:
                     pass
 
@@ -1306,7 +1367,7 @@ def rev_scan_job(force_retrain=False, lock_eod=False):
     finally:
         REV["running"] = False
 
-# ---------- 5. MARKET STRUCTURE (EXACT PINE v6.0 W + 3H ENGINE) ----------
+# ---------- 5. MARKET STRUCTURE (v8.4: AUTO 3H BOS/CHoCH TABLE SCAN + LIVE 15M BLINKING CMP) ----------
 def resample_weekly(daily):
     weeks = {}
     for ts, o, h, l, cl, v in daily:
@@ -1417,13 +1478,14 @@ def run_weekly_pine(w_bars, use_close=True):
 
 def run_3h_pine(bars_3h, w_dir, w_bos, use_close=True):
     if len(bars_3h) < 4:
-        return [], "Developing"
+        return [], "Developing", 0, ""
     lock_bull = (w_dir == 1 and not w_bos)
     lock_bear = (w_dir == -1 and not w_bos)
 
     h_t = h_d = 0
     h_b = False
     h_e = h_et = h_r = h_lp = h_lpt = h_ap = h_apt = h_ph = h_pl = None
+    last_evt = ""
     pivots = []
 
     for ts, o, h, l, c, _ in bars_3h[:-1]:
@@ -1443,6 +1505,9 @@ def run_3h_pine(bars_3h, w_dir, w_bos, use_close=True):
             if h_ph is not None and c > h_ph:
                 if h_t == -1 and not lock_bear:
                     h_t = 1
+                    last_evt = "3H CHoCH ↑"
+                else:
+                    last_evt = "3H BOS ↑"
                 h_b = True
             bc = (h_t == 1 and not h_b and c < h_lp)
             bp = (c < h_r) if use_close else (l < h_r)
@@ -1457,6 +1522,7 @@ def run_3h_pine(bars_3h, w_dir, w_bos, use_close=True):
                 h_ph, h_lp, h_lpt = h_e, h_e, h_et
                 if bc and not lock_bull:
                     h_t, h_b = -1, True
+                    last_evt = "3H CHoCH ↓"
                 else:
                     h_b = False
                 h_d, h_e, h_et, h_r = -1, l, ts, h
@@ -1466,6 +1532,9 @@ def run_3h_pine(bars_3h, w_dir, w_bos, use_close=True):
             if h_pl is not None and c < h_pl:
                 if h_t == 1 and not lock_bull:
                     h_t = -1
+                    last_evt = "3H CHoCH ↓"
+                else:
+                    last_evt = "3H BOS ↓"
                 h_b = True
             bc = (h_t == -1 and not h_b and c > h_lp)
             bp = (c > h_r) if use_close else (h > h_r)
@@ -1480,6 +1549,7 @@ def run_3h_pine(bars_3h, w_dir, w_bos, use_close=True):
                 h_pl, h_lp, h_lpt = h_e, h_e, h_et
                 if bc and not lock_bear:
                     h_t, h_b = 1, True
+                    last_evt = "3H CHoCH ↑"
                 else:
                     h_b = False
                 h_d, h_e, h_et, h_r = 1, h, ts, l
@@ -1497,7 +1567,82 @@ def run_3h_pine(bars_3h, w_dir, w_bos, use_close=True):
     st3 = "3H HH-HL (BULL)" if h_t == 1 else ("3H LH-LL (BEAR)" if h_t == -1 else "INIT")
     if h_t != 0 and h_d != h_t:
         st3 += " • 3H PB"
-    return pivots, st3
+    return pivots, st3, h_t, last_evt
+
+def run_15m_trend(bars_15m):
+    if len(bars_15m) < 4:
+        return 1, "15m HH-HL (BULL)", None, None
+    t_dir = d_dir = 0
+    bos = False
+    ext = ref = lpiv = prev_h = prev_l = None
+    for _, o, h, l, c, _ in bars_15m:
+        if d_dir == 0:
+            t_dir = 1 if c >= o else -1
+            d_dir, bos = t_dir, True
+            lpiv = l if d_dir == 1 else h
+            prev_l, prev_h = l, h
+            ext = h if d_dir == 1 else l
+            ref = l if d_dir == 1 else h
+        elif d_dir == 1:
+            if h > ext:
+                ext, ref = h, l
+            if prev_h is not None and c > prev_h:
+                t_dir, bos = 1, True
+            bear_ch = (t_dir == 1 and not bos and c < lpiv)
+            if (t_dir == -1 and c < ref) or (t_dir == 1 and bos and c < ref) or bear_ch:
+                prev_h, lpiv = ext, ext
+                if bear_ch:
+                    t_dir, bos = -1, True
+                else:
+                    bos = False
+                d_dir, ext, ref = -1, l, h
+        elif d_dir == -1:
+            if l < ext:
+                ext, ref = l, h
+            if prev_l is not None and c < prev_l:
+                t_dir, bos = -1, True
+            bull_ch = (t_dir == -1 and not bos and c > lpiv)
+            if (t_dir == 1 and c > ref) or (t_dir == -1 and bos and c > ref) or bull_ch:
+                prev_l, lpiv = ext, ext
+                if bull_ch:
+                    t_dir, bos = 1, True
+                else:
+                    bos = False
+                d_dir, ext, ref = 1, h, l
+    lbl = "15m HH-HL (BULL)" if t_dir == 1 else "15m LH-LL (BEAR)"
+    return (1 if t_dir >= 0 else -1), lbl, prev_h, prev_l
+
+def get_15m_status(sym, live_ltp=None, force=False):
+    cached = M15_CACHE.get(sym)
+    if force or not cached or (time.time() - cached["ts"] > 120):
+        try:
+            bars = candles(f"NSE:{sym}-EQ", 7, res="15")
+            tr, lbl, ph, pl = run_15m_trend(bars)
+            cached = {"ts": time.time(), "trend": tr, "label": lbl, "ph": ph, "pl": pl}
+            M15_CACHE[sym] = cached
+        except Exception:
+            if not cached:
+                cached = {"ts": time.time(), "trend": 1, "label": "15m HH-HL (BULL)", "ph": None, "pl": None}
+    tr, lbl = cached["trend"], cached["label"]
+    if live_ltp is not None:
+        if cached["ph"] is not None and live_ltp > cached["ph"]:
+            tr, lbl = 1, "15m HH-HL (BULL)"
+        elif cached["pl"] is not None and live_ltp < cached["pl"]:
+            tr, lbl = -1, "15m LH-LL (BEAR)"
+    return tr, lbl
+
+def compute_h3_badge(w_trend_str, w_wave, w_zone, h_t, h_evt):
+    if h_t == 0:
+        return "–", False
+    if w_trend_str == "BULLISH" and h_t == 1:
+        if w_wave == "PULLBACK" and w_zone == "DISCOUNT":
+            return f"⚡ W-BULL DISC + 3H TURN ({h_evt or 'HH-HL'})", True
+        return f"✅ 3H BULL ({h_evt or 'HH-HL'})", True
+    if w_trend_str == "BEARISH" and h_t == -1:
+        if w_wave == "PULLBACK" and w_zone == "PREMIUM":
+            return f"⚡ W-BEAR PREM + 3H TURN ({h_evt or 'LH-LL'})", True
+        return f"✅ 3H BEAR ({h_evt or 'LH-LL'})", True
+    return f"3H {'BULL' if h_t == 1 else 'BEAR'} (Counter)", False
 
 def analyze_weekly(sym, daily):
     w_bars = resample_weekly(daily)
@@ -1511,15 +1656,21 @@ def analyze_weekly(sym, daily):
     zone = ("DISCOUNT" if ltp <= eq50 else "PREMIUM") if trend == "BULLISH" else ("PREMIUM" if ltp >= eq50 else "DISCOUNT")
     show_pivs = res["pivots"][-7:]
     leg_start_ts = res["leg_start_ts"]
+    prev = WEEKLY_MAP.get(sym, {})
     info = {
         "sym": sym, "sector": SECTOR.get(sym, "OTHER"), "ltp": ltp,
         "trend": trend, "wave": wave, "eq50": eq50, "zone": zone,
         "leg_start": datetime.fromtimestamp(leg_start_ts, IST).strftime("%d %b"),
         "w_pivots": show_pivs, "leg_start_ts": leg_start_ts,
-        "w_dir": res["w_dir"], "w_bos": res["w_bos"]
+        "w_dir": res["w_dir"], "w_bos": res["w_bos"],
+        "h3_badge": prev.get("h3_badge", "Click to scan"),
+        "h3_turn": prev.get("h3_turn", False),
+        "h3_pivots": prev.get("h3_pivots"),
+        "h3_st": prev.get("h3_st"),
+        "h3_ts": prev.get("h3_ts", 0)
     }
     WEEKLY_MAP[sym] = info
-    return {k: v for k, v in info.items() if k not in ("w_pivots", "leg_start_ts", "w_dir", "w_bos")}
+    return {k: info[k] for k in ("sym", "sector", "ltp", "trend", "wave", "eq50", "zone", "leg_start", "h3_badge", "h3_turn")}
 
 def structure_job():
     try:
@@ -1535,14 +1686,72 @@ def structure_job():
                         rows.append(res)
             except Exception:
                 pass
-        rows.sort(key=lambda x: (x["wave"] != "PULLBACK", x["zone"] != ("DISCOUNT" if x["trend"] == "BULLISH" else "PREMIUM"), x["sym"]))
+
+        # Prioritize Weekly Discount (Bullish) / Premium (Bearish) Pullbacks for automatic 3H BOS/CHoCH scan
+        rows.sort(key=lambda x: (
+            x["wave"] != "PULLBACK",
+            x["zone"] != ("DISCOUNT" if x["trend"] == "BULLISH" else "PREMIUM"),
+            x["sym"]
+        ))
+
+        top_cands = [r for r in rows if (r["trend"] == "BULLISH" and r["zone"] == "DISCOUNT") or (r["trend"] == "BEARISH" and r["zone"] == "PREMIUM")][:30]
+        if len(top_cands) < 25:
+            seen = {r["sym"] for r in top_cands}
+            for r in rows:
+                if r["sym"] not in seen:
+                    top_cands.append(r); seen.add(r["sym"])
+                if len(top_cands) >= 28:
+                    break
+
+        for idx_i, r in enumerate(top_cands):
+            s = r["sym"]
+            STRUCT["msg"] = f"Scanning 3H BOS/CHoCH Alignment: {idx_i+1}/{len(top_cands)} ({s})"
+            w = WEEKLY_MAP.get(s)
+            if not w:
+                continue
+            try:
+                days_back = min(90, max(25, int((time.time() - w["leg_start_ts"]) / 86400) + 10))
+                c3h = candles(f"NSE:{s}-EQ", days_back, res="180")
+                sub3h = [x for x in c3h if int(x[0]) >= w["leg_start_ts"] - 86400]
+                p3h, st3, h_t, h_evt = run_3h_pine(sub3h, w["w_dir"], w["w_bos"], use_close=True)
+                badge, aligned = compute_h3_badge(w["trend"], w["wave"], w["zone"], h_t, h_evt)
+                w["h3_badge"], w["h3_turn"] = badge, aligned
+                w["h3_pivots"], w["h3_st"], w["h3_ts"] = p3h, st3, time.time()
+                r["h3_badge"], r["h3_turn"] = badge, aligned
+            except Exception:
+                pass
+
+        rows.sort(key=lambda x: (
+            not x["h3_turn"],
+            x["wave"] != "PULLBACK",
+            x["zone"] != ("DISCOUNT" if x["trend"] == "BULLISH" else "PREMIUM"),
+            x["sym"]
+        ))
         STRUCT["rows"] = rows
         STRUCT["at"] = now().strftime("%H:%M IST")
-        STRUCT["msg"] = f"Done: {len(rows)} stocks mapped ({STRUCT['at']})"
+        turns_cnt = sum(1 for r in rows if r["h3_turn"])
+        STRUCT["msg"] = f"Done: {len(rows)} Weekly mapped • {turns_cnt} stocks 3H Aligned/Turn ({STRUCT['at']})"
     except Exception as e:
         STRUCT["msg"] = f"Failed: {str(e)[:120]}"
     finally:
         STRUCT["running"] = False
+
+def get_live_eq_ltp(sym, fallback_ltp):
+    fsym = f"NSE:{sym}-EQ"
+    ensure_ws([fsym])
+    if fsym in LIVE_TICKS:
+        return round(float(LIVE_TICKS[fsym]), 2), True
+    if sym in LIVE_OHLC and LIVE_OHLC[sym][3] > 0:
+        return round(float(LIVE_OHLC[sym][3]), 2), False
+    try:
+        q = api("/data/quotes", symbols=fsym).get("d", [])
+        if q:
+            lp = float(q[0].get("v", {}).get("lp") or 0)
+            if lp > 0:
+                return round(lp, 2), False
+    except Exception:
+        pass
+    return round(float(fallback_ltp), 2), False
 
 def get_structure_detail(sym):
     w = WEEKLY_MAP.get(sym)
@@ -1555,19 +1764,370 @@ def get_structure_detail(sym):
     if not w:
         return {"error": f"Unable to map weekly zigzag for {sym}"}
 
-    days_back = min(90, max(25, int((time.time() - w["leg_start_ts"]) / 86400) + 10))
-    c3h = candles(f"NSE:{sym}-EQ", days_back, res="180")
-    sub3h = [x for x in c3h if int(x[0]) >= w["leg_start_ts"] - 86400]
-    p3h, st3 = run_3h_pine(sub3h, w["w_dir"], w["w_bos"], use_close=True)
+    if w.get("h3_pivots") and (time.time() - w.get("h3_ts", 0) < 300):
+        p3h, st3 = w["h3_pivots"], w["h3_st"]
+    else:
+        days_back = min(90, max(25, int((time.time() - w["leg_start_ts"]) / 86400) + 10))
+        c3h = candles(f"NSE:{sym}-EQ", days_back, res="180")
+        sub3h = [x for x in c3h if int(x[0]) >= w["leg_start_ts"] - 86400]
+        p3h, st3, h_t, h_evt = run_3h_pine(sub3h, w["w_dir"], w["w_bos"], use_close=True)
+        badge, aligned = compute_h3_badge(w["trend"], w["wave"], w["zone"], h_t, h_evt)
+        w["h3_badge"], w["h3_turn"] = badge, aligned
+        w["h3_pivots"], w["h3_st"], w["h3_ts"] = p3h, st3, time.time()
+        for row in STRUCT["rows"]:
+            if row["sym"] == sym:
+                row["h3_badge"], row["h3_turn"] = badge, aligned
+
+    live_ltp, is_ws = get_live_eq_ltp(sym, w["ltp"])
+    m15_trend, m15_label = get_15m_status(sym, live_ltp=live_ltp, force=False)
 
     return {
-        "sym": sym, "ltp": w["ltp"], "trend": w["trend"], "wave": w["wave"],
+        "sym": sym, "ltp": live_ltp, "ws": is_ws, "at": now().strftime("%H:%M:%S IST"),
+        "trend": w["trend"], "wave": w["wave"],
         "eq50": w["eq50"], "zone": w["zone"], "st3": st3,
+        "h3_badge": w.get("h3_badge", ""),
+        "m15_trend": m15_trend, "m15_label": m15_label,
         "w_pivots": [{"ts": p["ts"], "p": p["p"], "t": p["t"], "d": datetime.fromtimestamp(p["ts"], IST).strftime("%d %b")} for p in w["w_pivots"]],
         "h3_pivots": p3h
     }
 
-# ---------- 6. DEEP-THINKING AI MARKET BRIEF (AUTO-DISCOVERY + SAFE FALLBACK) ----------
+# ---------- 6. TAB 4: GMM REGIME ML + 3-MODEL ENSEMBLE SQUEEZE ML ----------
+def squeeze_features(bars, with_labels=True):
+    a = np.array(bars, float)
+    if len(a) < 55:
+        return []
+    ts, o, h, l, cl, v = a[:, :6].T
+    tr = np.maximum(h[1:], cl[:-1]) - np.minimum(l[1:], cl[:-1])
+    out = []
+    end_i = len(cl) - 3 if with_labels else len(cl)
+    start_i = 50 if with_labels else len(cl) - 1
+    for i in range(start_i, end_i):
+        atr5 = float(tr[i-5:i].mean()) or 0.5
+        atr20 = float(tr[i-20:i].mean()) or 1.0
+        comp = atr5 / atr20
+        rngs = h[i-6:i+1] - l[i-6:i+1]
+        nr7 = bool(rngs[-1] <= rngs.min() * 1.02)
+        if comp > 0.85 and not nr7:
+            continue
+        rng = float(h[i] - l[i]) or 0.05
+        clv = (cl[i] - l[i]) / rng
+        v_dry = float(v[i-4:i+1].mean()) / max(float(v[i-20:i].mean()), 1.0)
+        sma20 = float(cl[i-20:i].mean())
+        sma50 = float(cl[i-50:i].mean())
+        sd20 = float(cl[i-20:i].std()) or 0.5
+        bb_ratio = sd20 / atr20
+        lo20, hi20 = float(l[i-20:i].min()), float(h[i-20:i].max())
+        pos20 = (cl[i] - lo20) / max(hi20 - lo20, 0.05)
+        mom5 = (cl[i] - cl[i-5]) / atr20
+
+        f = [
+            comp, float(nr7), math.log(max(v_dry, 0.05)), bb_ratio, clv,
+            (cl[i] - sma20) / atr20, (cl[i] - sma50) / atr20, pos20, mom5, rng / atr20
+        ]
+        y_exp = y_dir = None
+        if with_labels:
+            up_mv = float(h[i+1:i+4].max() - cl[i])
+            dn_mv = float(cl[i] - l[i+1:i+4].min())
+            y_exp = 1 if max(up_mv, dn_mv) >= 2.0 * atr20 else 0
+            y_dir = 1 if up_mv >= dn_mv else 0
+        meta = {
+            "comp": round(comp, 2), "nr7": nr7, "v_dry": round(v_dry, 2),
+            "ltp": round(float(cl[i]), 2),
+            "up_trig": round(float(h[i-4:i+1].max()), 2),
+            "dn_trig": round(float(l[i-4:i+1].min()), 2)
+        }
+        out.append((int(ts[i]), f, y_exp, y_dir, meta))
+    return out
+
+def regime_squeeze_job():
+    try:
+        if GaussianMixture is None or HistGradientBoostingClassifier is None:
+            raise Exception("scikit-learn not installed")
+
+        REGIME["msg"] = "Training 3-State GMM Regime ML on Nifty 50 (1Y)..."
+        nc = candles("NSE:NIFTY50-INDEX", 365)
+        if len(nc) < 80:
+            raise Exception("Insufficient Nifty history for GMM")
+        na = np.array(nc, float)
+        nh, nl, ncl = na[:, 2], na[:, 3], na[:, 4]
+        ntr = np.maximum(nh[1:], ncl[:-1]) - np.minimum(nl[1:], ncl[:-1])
+        nf = []
+        for i in range(20, len(ncl)):
+            a5 = float(ntr[i-5:i].mean()) or 1.0
+            a20 = float(ntr[i-20:i].mean()) or 1.0
+            p10 = float(np.sum(np.abs(np.diff(ncl[i-10:i+1])))) or 1.0
+            er10 = abs(ncl[i] - ncl[i-10]) / p10
+            rng_r = (nh[i] - nl[i]) / a20
+            mom5 = abs(ncl[i] - ncl[i-5]) / a20
+            nf.append([a5 / a20, er10, rng_r, mom5])
+        nf = np.array(nf, float)
+        sc_gmm = StandardScaler()
+        nf_z = sc_gmm.fit_transform(nf)
+        gmm = GaussianMixture(n_components=3, covariance_type="full", random_state=42, n_init=3)
+        gmm.fit(nf_z)
+
+        cents = sc_gmm.inverse_transform(gmm.means_)
+        idx_trend = int(np.argmax(cents[:, 1]))
+        rem = [k for k in range(3) if k != idx_trend]
+        idx_chop = rem[0] if cents[rem[0], 0] <= cents[rem[1], 0] else rem[1]
+        idx_vol = [k for k in rem if k != idx_chop][0]
+
+        probs = gmm.predict_proba(nf_z[-1:])[0]
+        p_trend = round(float(probs[idx_trend]) * 100)
+        p_chop = round(float(probs[idx_chop]) * 100)
+        p_vol = round(float(probs[idx_vol]) * 100)
+
+        trend_dir = "BULLISH" if ncl[-1] > float(ncl[-20:].mean()) else "BEARISH"
+        cur_vr, cur_er = round(float(nf[-1, 0]), 2), round(float(nf[-1, 1]), 2)
+
+        td = today()
+        dc = DESK_CACHE.get((td, "NIFTY", ""))
+        vix = dc["data"]["stats"].get("VIX") if (dc and dc.get("data")) else None
+        s_state = dc["data"].get("straddle_state") if (dc and dc.get("data")) else "N/A"
+        flow_rows = S["flow"] or []
+        adv = sum(1 for x in flow_rows if x.get("chg", 0) > 0)
+        breadth = round(100 * adv / max(len(flow_rows), 1), 1)
+
+        if p_trend >= p_chop and p_trend >= p_vol:
+            label = f"TRENDING ({trend_dir}) • {p_trend}%"
+            cls = "t-up" if trend_dir == "BULLISH" else "t-fall"
+            plan = "GMM favors directional follow-through. Prioritize 9:30 ML Sniper, ORB & Option Buying with trend."
+        elif p_chop >= p_vol:
+            label = f"CHOP / SELLER • {p_chop}%"
+            cls = "t-warn"
+            plan = "GMM detects low-efficiency compression. Avoid chasing breakouts; focus on Reversals or stay light."
+        else:
+            label = f"VOLATILE / REVERSAL • {p_vol}%"
+            cls = "t-ml"
+            plan = "GMM detects expanded two-sided volatility. Trade Wall rejections & 2-Day Reversal sweeps."
+
+        REGIME["regime"] = {
+            "label": label, "cls": cls, "plan": plan,
+            "p_trend": p_trend, "p_chop": p_chop, "p_vol": p_vol,
+            "er10": cur_er, "vol_ratio": cur_vr, "vix": vix,
+            "breadth": f"{breadth}% Adv", "straddle": s_state
+        }
+
+        syms = sorted(fno())
+        by_day = defaultdict(list)
+        live_cands = []
+        for n, s in enumerate(syms):
+            if n % 20 == 0:
+                REGIME["msg"] = f"Squeeze Ensemble ML: Reading {n+1}/{len(syms)} ({s})"
+            try:
+                c = get_daily_cached(s)
+                if len(c) < 60:
+                    continue
+                for ts_b, f, ye, yd, _ in squeeze_features(c, with_labels=True):
+                    by_day[ts_b].append((f, ye, yd))
+                cur_rows = squeeze_features(c, with_labels=False)
+                if cur_rows:
+                    _, cf, _, _, cmeta = cur_rows[-1]
+                    live_cands.append((s, cf, cmeta))
+            except Exception:
+                pass
+
+        all_days = sorted(by_day.keys())
+        if len(all_days) < 55:
+            raise Exception("Insufficient squeeze history for Ensemble ML")
+        tr_days, te_days = all_days[:-40], all_days[-40:]
+
+        X_tr = np.array([r[0] for d in tr_days for r in by_day[d]], float)
+        ye_tr = np.array([r[1] for d in tr_days for r in by_day[d]], int)
+        yd_tr = np.array([r[2] for d in tr_days for r in by_day[d]], int)
+
+        REGIME["msg"] = "Training 3-Model Ensemble (HistGBoost + ExtraTrees + Logistic)..."
+        sc_sq = StandardScaler()
+        X_tr_z = sc_sq.fit_transform(X_tr)
+
+        m_gb = HistGradientBoostingClassifier(max_iter=60, max_depth=4, learning_rate=0.06, min_samples_leaf=25, random_state=42).fit(X_tr, ye_tr)
+        m_et = ExtraTreesClassifier(n_estimators=60, max_depth=6, min_samples_leaf=15, random_state=42, n_jobs=1).fit(X_tr, ye_tr)
+        m_lr = LogisticRegression(C=0.5, max_iter=300).fit(X_tr_z, ye_tr)
+
+        def ens_exp(M):
+            return (m_gb.predict_proba(M)[:, 1] + m_et.predict_proba(M)[:, 1] + m_lr.predict_proba(sc_sq.transform(M))[:, 1]) / 3.0
+
+        exp_mask = (ye_tr == 1)
+        if exp_mask.sum() >= 40:
+            d_gb = HistGradientBoostingClassifier(max_iter=50, max_depth=3, learning_rate=0.06, min_samples_leaf=15, random_state=42).fit(X_tr[exp_mask], yd_tr[exp_mask])
+            d_lr = LogisticRegression(C=0.5, max_iter=300).fit(X_tr_z[exp_mask], yd_tr[exp_mask])
+            ens_dir = lambda M: (d_gb.predict_proba(M)[:, 1] + d_lr.predict_proba(sc_sq.transform(M))[:, 1]) / 2.0
+        else:
+            ens_dir = lambda M: np.full(len(M), 0.5)
+
+        hits = []
+        for d in te_days:
+            Xt = np.array([r[0] for r in by_day[d]], float)
+            yt = np.array([r[1] for r in by_day[d]], int)
+            pe = ens_exp(Xt)
+            for j in np.argsort(pe)[-3:]:
+                if pe[j] >= 0.45:
+                    hits.append(yt[j])
+        REGIME["sq_hr"] = f"40D Out-of-Sample (≥2x ATR in 3D): {100*np.mean(hits):.0f}% Hit Rate ({len(hits)} top picks)" if hits else "40D Backtest: calibrating"
+
+        squeezes = []
+        if live_cands:
+            Xl = np.array([x[1] for x in live_cands], float)
+            pe_l = ens_exp(Xl)
+            pd_l = ens_dir(Xl)
+            for i, (s, _, m) in enumerate(live_cands):
+                ep = round(float(pe_l[i]) * 100, 1)
+                dp = float(pd_l[i])
+                bias = "BULL" if dp >= 0.5 else "BEAR"
+                b_conf = round((dp if dp >= 0.5 else 1.0 - dp) * 100)
+                w = WEEKLY_MAP.get(s)
+                squeezes.append({
+                    "sym": s, "sector": SECTOR.get(s, "OTHER"),
+                    "exp_prob": ep, "bias": bias, "b_conf": b_conf,
+                    "comp": m["comp"], "nr7": m["nr7"], "v_dry": m["v_dry"],
+                    "w_tag": f"W-{w['trend'][:4]} {w['wave']}" if w else "–",
+                    "ltp": m["ltp"], "up_trig": m["up_trig"], "dn_trig": m["dn_trig"]
+                })
+        squeezes.sort(key=lambda x: x["exp_prob"], reverse=True)
+        REGIME["squeezes"] = squeezes[:20]
+        REGIME["at"] = now().strftime("%H:%M:%S IST")
+        REGIME["msg"] = f"Done • GMM: {label} • {len(squeezes)} squeeze setups scored ({REGIME['at']})"
+    except Exception as e:
+        REGIME["msg"] = f"Regime ML Failed: {str(e)[:120]}"
+    finally:
+        REGIME["running"] = False
+
+# ---------- 7. TAB 3: LIVE ORDER FLOW, CONTROL SUMMARY, DIVERGENCE & ICEBERG ----------
+def resolve_of_symbol(u):
+    fno()
+    u = u.strip().upper().replace(" FUT", "")
+    if u in S["idx_fut"]:
+        return S["idx_fut"][u]
+    if u in S["fno"]:
+        return S["fno"][u]
+    if ":" in u:
+        return u
+    return f"NSE:{u}-EQ"
+
+def poll_orderflow(u):
+    fsym = resolve_of_symbol(u)
+    if OF_STATE["fyers_sym"] != fsym:
+        OF_STATE.update(
+            sym=u, fyers_sym=fsym, net_delta=0, iceberg_cnt=0, abs_cnt=0,
+            last_vol=None, last_ltp=None
+        )
+        OF_STATE["ticks"].clear()
+        OF_STATE["alerts"].clear()
+        OF_STATE["level_exec"].clear()
+        OF_STATE["last_ice_ts"].clear()
+
+    d = next(iter(api("/data/depth", symbol=fsym, ohlcv_flag=1)["d"].values()))
+    ltp = round(float(d.get("ltp") or 0), 2)
+    vol = int(d.get("v") or 0)
+    tbq = int(d.get("totalbuyqty") or 0)
+    tsq = int(d.get("totalsellqty") or 0)
+    bids = d.get("bids") or []
+    asks = d.get("ask") or []
+
+    avg_b = sum(int(x.get("volume", 0)) for x in bids) / max(len(bids), 1)
+    avg_a = sum(int(x.get("volume", 0)) for x in asks) / max(len(asks), 1)
+    avg_lvl = max((avg_b + avg_a) * 0.5, 50.0)
+
+    bid_rows = [{
+        "p": round(float(x.get("price", 0)), 2),
+        "v": int(x.get("volume", 0)),
+        "o": int(x.get("ord", 0)),
+        "wall": int(x.get("volume", 0)) >= avg_b * 1.8 and int(x.get("volume", 0)) >= 200
+    } for x in bids[:5]]
+
+    ask_rows = [{
+        "p": round(float(x.get("price", 0)), 2),
+        "v": int(x.get("volume", 0)),
+        "o": int(x.get("ord", 0)),
+        "wall": int(x.get("volume", 0)) >= avg_a * 1.8 and int(x.get("volume", 0)) >= 200
+    } for x in asks[:5]]
+
+    best_bid = bid_rows[0]["p"] if bid_rows else ltp
+    best_ask = ask_rows[0]["p"] if ask_rows else ltp
+    spread = round(max(0.0, best_ask - best_bid), 2)
+    imb = round(((tbq - tsq) / max(tbq + tsq, 1)) * 100, 1)
+
+    d_vol = 0
+    tick_delta = 0
+    evt = None
+    ts_str = now().strftime("%H:%M:%S")
+
+    if OF_STATE["last_vol"] is not None and vol >= OF_STATE["last_vol"]:
+        d_vol = vol - OF_STATE["last_vol"]
+        if d_vol > 0:
+            if ltp >= best_ask:
+                tick_delta = d_vol
+            elif ltp <= best_bid:
+                tick_delta = -d_vol
+            else:
+                tick_delta = d_vol if (OF_STATE["last_ltp"] is None or ltp >= OF_STATE["last_ltp"]) else -d_vol
+            OF_STATE["net_delta"] += tick_delta
+
+            p_key = round(ltp, 2)
+            OF_STATE["level_exec"][p_key] += d_vol
+            vis_qty = 0
+            for r in bid_rows + ask_rows:
+                if abs(r["p"] - p_key) <= 0.1:
+                    vis_qty = max(vis_qty, r["v"])
+            vis_qty = max(vis_qty, int(avg_lvl * 0.5))
+
+            price_stalled = OF_STATE["last_ltp"] is not None and abs(ltp - OF_STATE["last_ltp"]) <= max(0.15, ltp * 0.0001)
+            now_ts = time.time()
+
+            if OF_STATE["level_exec"][p_key] >= max(vis_qty * 2.5, 400) and (now_ts - OF_STATE["last_ice_ts"][p_key] > 20):
+                OF_STATE["iceberg_cnt"] += 1
+                OF_STATE["last_ice_ts"][p_key] = now_ts
+                side_lbl = "Hidden Bid" if tick_delta < 0 else "Hidden Ask"
+                evt = {"type": "ICEBERG", "side": "BULL" if tick_delta < 0 else "BEAR", "qty": int(OF_STATE["level_exec"][p_key])}
+                OF_STATE["alerts"].appendleft(f"{ts_str} • 💎 ICEBERG @ ₹{p_key} • {int(OF_STATE['level_exec'][p_key]):,} ({side_lbl})")
+                OF_STATE["level_exec"][p_key] = 0
+            elif price_stalled and d_vol >= max(avg_lvl * 0.9, 250):
+                OF_STATE["abs_cnt"] += 1
+                side_lbl = "Passive Bids" if tick_delta < 0 else "Passive Asks"
+                evt = {"type": "ABS", "side": "BULL" if tick_delta < 0 else "BEAR", "qty": d_vol}
+                OF_STATE["alerts"].appendleft(f"{ts_str} • 🟢 ABSORPTION @ ₹{p_key} • {d_vol:,} ({side_lbl})")
+
+    OF_STATE["last_vol"] = vol
+    OF_STATE["last_ltp"] = ltp
+    OF_STATE["ticks"].append({"t": ts_str, "p": ltp, "d": tick_delta, "cvd": OF_STATE["net_delta"], "evt": evt})
+
+    tks = list(OF_STATE["ticks"])
+    ctrl = {"label": "BALANCED / WAITING", "cls": "t-mid", "reason": "Collecting live ticks to measure buyer/seller aggression..."}
+    div_msg = ""
+    if len(tks) >= 6:
+        win = tks[-15:]
+        p_chg = win[-1]["p"] - win[0]["p"]
+        d_chg = win[-1]["cvd"] - win[0]["cvd"]
+        if p_chg > 0 and d_chg > 0 and imb >= -5:
+            ctrl = {"label": "🟢 BUYERS IN CONTROL (Initiative)", "cls": "t-up", "reason": "Aggressive buying lifting offers with positive delta & price follow-through."}
+        elif p_chg < 0 and d_chg < 0 and imb <= 5:
+            ctrl = {"label": "🔴 SELLERS IN CONTROL (Initiative)", "cls": "t-fall", "reason": "Aggressive selling hitting bids with negative delta & downward push."}
+        elif p_chg >= 0 and d_chg < -max(avg_lvl, 200):
+            ctrl = {"label": "⚡ SELLERS TRAPPED (Bull Absorption)", "cls": "t-up", "reason": "Heavy selling delta failed to push price down — passive buyers absorbing."}
+        elif p_chg <= 0 and d_chg > max(avg_lvl, 200):
+            ctrl = {"label": "⚠️ BUYERS TRAPPED (Bear Absorption)", "cls": "t-fall", "reason": "Heavy buying delta failed to lift price — passive sellers absorbing."}
+        else:
+            ctrl = {"label": "⚖️ TWO-SIDED / CHOP", "cls": "t-warn", "reason": "Mixed delta and order-book flow — wait for wall break or absorption."}
+
+        w20 = tks[-20:]
+        max_p, min_p = max(x["p"] for x in w20), min(x["p"] for x in w20)
+        max_c, min_c = max(x["cvd"] for x in w20), min(x["cvd"] for x in w20)
+        c_span = max(max_c - min_c, 1)
+        if ltp >= max_p and (max_c - OF_STATE["net_delta"]) > 0.35 * c_span:
+            div_msg = "⚠️ BEARISH DELTA DIVERGENCE (Price at High, CVD Lagging — Fake Breakout Risk)"
+        elif ltp <= min_p and (OF_STATE["net_delta"] - min_c) > 0.35 * c_span:
+            div_msg = "⚡ BULLISH DELTA DIVERGENCE (Price at Low, CVD Rising — Reversal Watch)"
+
+    return {
+        "sym": u, "fyers_sym": fsym, "ltp": ltp, "spread": spread, "at": ts_str,
+        "net_delta": OF_STATE["net_delta"], "imbalance": imb,
+        "tbq": tbq, "tsq": tsq, "control": ctrl, "divergence": div_msg,
+        "iceberg_cnt": OF_STATE["iceberg_cnt"], "abs_cnt": OF_STATE["abs_cnt"],
+        "bids": bid_rows, "asks": list(reversed(ask_rows)),
+        "ticks": tks, "alerts": list(OF_STATE["alerts"])
+    }
+
+# ---------- 8. DEEP-THINKING AI MARKET BRIEF (AUTO-DISCOVERY + SAFE FALLBACK) ----------
 def build_ai_context():
     td = today()
     flow_rows = [merged(r) for r in S["flow"]] if S["flow"] else []
@@ -1612,13 +2172,20 @@ def build_ai_context():
 
     st_rows = STRUCT.get("rows") or []
     struct_ctx = {
+        "h3_turns": [{"sym": x["sym"], "trend": x["trend"], "h3": x["h3_badge"]} for x in st_rows if x.get("h3_turn")][:6],
         "bull_pb_discount": [x["sym"] for x in st_rows if x["trend"] == "BULLISH" and x["wave"] == "PULLBACK" and x["zone"] == "DISCOUNT"][:5],
         "bear_pb_premium": [x["sym"] for x in st_rows if x["trend"] == "BEARISH" and x["wave"] == "PULLBACK" and x["zone"] == "PREMIUM"][:5]
+    }
+
+    reg_ctx = {
+        "gmm_regime": REGIME.get("regime"),
+        "top_squeezes": [{"sym": x["sym"], "exp_prob": x["exp_prob"], "bias": x["bias"]} for x in (REGIME.get("squeezes") or [])[:4]]
     }
 
     return {
         "timestamp_ist": now().strftime("%d %b %Y %H:%M IST"),
         "nifty_chg_pct": S.get("nifty"),
+        "regime_and_squeeze_ml": reg_ctx,
         "option_desk": desk_ctx,
         "sectors": sec_ctx,
         "intraday_ml_flow": top_flow,
@@ -1656,14 +2223,14 @@ def ai_brief_job():
         prompt = (
             "You are an institutional NSE F&O & Index Options Quant Desk Strategist. "
             "First, use Google Search (if available) to check today's latest Indian stock market cues (Gift Nifty, US/Asian cues, RBI/macro/sector catalysts, FII/DII flows). "
-            "Then deeply cross-analyze the live 6-tab QuantFlow data below—explicitly spotting CONFLUENCE and CONTRADICTIONS "
-            "(e.g., PCR bullish vs Straddle melting below VWAP, or sector weak vs stock ML bullish).\n\n"
-            f"LIVE 6-TAB DATA:\n{json.dumps(ctx)}\n\n"
+            "Then deeply cross-analyze the live 7-tab QuantFlow data below—explicitly spotting CONFLUENCE and CONTRADICTIONS "
+            "(e.g., PCR bullish vs Straddle melting below VWAP, or GMM Chop vs Breakout picks).\n\n"
+            f"LIVE 7-TAB DATA:\n{json.dumps(ctx)}\n\n"
             "Write a sharp, actionable, no-fluff market brief in clear Indian English with these exact 5 bold headings:\n"
             "**1. Global & News Impact:** (Today's real good/bad catalysts)\n"
-            "**2. Nifty & BankNifty Mood:** (Trending Day vs Option-Seller Chop + exact Call/Put Wall & Straddle VWAP levels)\n"
+            "**2. Nifty & BankNifty Regime & Mood:** (GMM Regime % + exact Call/Put Wall & Straddle VWAP levels)\n"
             "**3. Sector Rotation:** (Strongest vs Weakest sectors & why)\n"
-            "**4. Top 2-3 High-Conviction Stocks:** (Best confluence across 9:30 ML, 10-Point Flow, Reversal & Weekly Structure)\n"
+            "**4. Top 2-3 High-Conviction Stocks:** (Best confluence across A+ Sniper, Squeeze ML, Reversal & Weekly/3H Structure)\n"
             "**5. Trap / Risk Warning:** (Specific contradictions or traps to avoid today)\n"
             "Keep it crisp (under 240 words). No disclaimers or generic gyaan."
         )
@@ -1681,13 +2248,13 @@ def ai_brief_job():
         models_to_try = discover_gemini_models(api_key)
         last_err = ""
         for model_name in models_to_try:
-            AI_BRIEF["msg"] = f"Analyzing ({model_name}) across 6 tabs + live news..."
+            AI_BRIEF["msg"] = f"Analyzing ({model_name}) across 7 tabs + live news..."
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={api_key}"
             r = requests.post(url, json=body_search, timeout=55)
             mode_lbl = "Live Search"
             if r.status_code in (400, 429):
                 r = requests.post(url, json=body_plain, timeout=55)
-                mode_lbl = "6-Tab Analysis"
+                mode_lbl = "7-Tab Analysis"
             if r.status_code == 200:
                 j = r.json()
                 parts = j.get("candidates", [{}])[0].get("content", {}).get("parts", [])
@@ -1706,7 +2273,7 @@ def ai_brief_job():
     finally:
         AI_BRIEF["running"] = False
 
-# ---------- 7. MASTER AUTO-RECORDER (ALL TABS) ----------
+# ---------- 9. MASTER AUTO-RECORDER ----------
 def master_poller():
     while True:
         try:
@@ -1730,11 +2297,14 @@ def master_poller():
                 if is_td and hm >= "15:35" and EOD_DONE["date"] != today():
                     EOD_DONE["date"] = today()
                     if not RADAR["running"]:
-                        RADAR.update(running=True, msg="Auto EOD: Running ML Radar...")
+                        RADAR.update(running=True, msg="Auto EOD: Running Triple-Barrier ML Radar...")
                         radar_job()
                     if not STRUCT["running"]:
-                        STRUCT.update(running=True, msg="Auto EOD: Mapping Weekly Structure...")
+                        STRUCT.update(running=True, msg="Auto EOD: Mapping Weekly + 3H Structure...")
                         structure_job()
+                    if not REGIME["running"]:
+                        REGIME.update(running=True, msg="Auto EOD: Running GMM Regime & Squeeze Ensemble ML...")
+                        regime_squeeze_job()
                     if not REV["running"]:
                         REV.update(running=True, msg="Auto EOD: Locking 1D Reversal Signals...")
                         rev_scan_job(force_retrain=False, lock_eod=True)
@@ -1791,15 +2361,32 @@ def callback():
         return redirect("/")
     return f"<h3>Fyers Token Error: {res}</h3><a href='/'>Go Back</a>"
 
+@app.route("/api/orderflow")
+def api_orderflow():
+    if not connected():
+        return jsonify(error="Fyers Login required")
+    u = request.args.get("sym", "NIFTY").strip().upper()
+    try:
+        return jsonify(poll_orderflow(u))
+    except Exception as e:
+        return jsonify(error=str(e)[:120])
+
 @app.route("/api/ai_brief", methods=["GET", "POST"])
 def api_ai_brief():
     if request.method == "POST":
         if not is_admin():
             return jsonify(error="Admin only"), 403
         if not AI_BRIEF["running"]:
-            AI_BRIEF.update(running=True, msg="Starting Deep Analysis across 6 tabs + live news...")
+            AI_BRIEF.update(running=True, msg="Starting Deep Analysis across 7 tabs + live news...")
             threading.Thread(target=ai_brief_job, daemon=True).start()
     return jsonify(AI_BRIEF)
+
+@app.route("/api/regime", methods=["GET", "POST"])
+def api_regime():
+    if request.method == "POST" and connected() and not REGIME["running"]:
+        REGIME.update(running=True, msg="Starting GMM Regime + 3-Model Squeeze Ensemble ML...")
+        threading.Thread(target=regime_squeeze_job, daemon=True).start()
+    return jsonify(REGIME)
 
 @app.route("/api/flow")
 def api_flow():
@@ -1883,7 +2470,7 @@ def api_desk_ticks():
 @app.route("/api/radar", methods=["GET", "POST"])
 def api_radar():
     if request.method == "POST" and connected() and not RADAR["running"]:
-        RADAR.update(running=True, msg="Starting ML Radar...")
+        RADAR.update(running=True, msg="Starting Triple-Barrier ML Radar...")
         threading.Thread(target=radar_job, daemon=True).start()
     return jsonify(RADAR)
 
@@ -1898,7 +2485,7 @@ def api_reversals():
 @app.route("/api/structure", methods=["GET", "POST"])
 def api_structure():
     if request.method == "POST" and connected() and not STRUCT["running"]:
-        STRUCT.update(running=True, msg="Starting Weekly Structure Scan...")
+        STRUCT.update(running=True, msg="Starting Weekly + 3H BOS/CHoCH Structure Scan...")
         threading.Thread(target=structure_job, daemon=True).start()
     return jsonify(STRUCT)
 
@@ -1914,13 +2501,30 @@ def api_structure_detail():
     except Exception as e:
         return jsonify(error=str(e)[:120])
 
+@app.route("/api/structure_live")
+def api_structure_live():
+    if not connected():
+        return jsonify(ok=False)
+    sym = request.args.get("sym", "").strip().upper()
+    if not sym:
+        return jsonify(ok=False)
+    w = WEEKLY_MAP.get(sym)
+    fallback = w["ltp"] if w else 0
+    ltp, is_ws = get_live_eq_ltp(sym, fallback)
+    m15_trend, m15_label = get_15m_status(sym, live_ltp=ltp, force=False)
+    return jsonify(
+        ok=True, sym=sym, ltp=ltp, ws=is_ws,
+        m15_trend=m15_trend, m15_label=m15_label,
+        at=now().strftime("%H:%M:%S IST")
+    )
+
 threading.Thread(target=master_poller, daemon=True).start()
 
 HTML_PAGE = """<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>QuantFlow Master v7.9.2</title>
+<title>QuantFlow Master v8.4</title>
 <style>
   *{box-sizing:border-box;font-family:system-ui,-apple-system,sans-serif}
   body{margin:0;background:#f4f6f9;color:#111827}
@@ -1929,8 +2533,8 @@ HTML_PAGE = """<!DOCTYPE html>
   .badge{font-size:11px;padding:4px 9px;border-radius:99px;font-weight:700}
   .ok{background:#16a34a;color:#fff}.off{background:#dc2626;color:#fff}
   nav{background:#fff;border-bottom:1px solid #e2e8f0;display:flex;gap:6px;padding:8px 10px;position:sticky;top:44px;z-index:15;overflow-x:auto;justify-content:flex-start}
-  @media(min-width:960px){nav{justify-content:center}}
-  .tab-btn{border:none;background:#f1f5f9;color:#334155;padding:8px 12px;border-radius:8px;font-weight:700;font-size:12.5px;cursor:pointer;white-space:nowrap}
+  @media(min-width:1120px){nav{justify-content:center}}
+  .tab-btn{border:none;background:#f1f5f9;color:#334155;padding:8px 11px;border-radius:8px;font-weight:700;font-size:12px;cursor:pointer;white-space:nowrap}
   .tab-btn.active{background:#0284c7;color:#fff}
   .wrap{max-width:1180px;margin:0 auto;padding:12px}
   .card{background:#fff;border-radius:12px;padding:14px;box-shadow:0 1px 4px rgba(0,0,0,.07);margin-bottom:12px}
@@ -1939,6 +2543,7 @@ HTML_PAGE = """<!DOCTYPE html>
   .btn{border:none;padding:7px 11px;border-radius:8px;font-weight:700;font-size:12px;cursor:pointer;background:#e2e8f0;color:#1e293b}
   .btn.active{background:#0f172a;color:#fff}
   .btn.bull.active{background:#16a34a;color:#fff}.btn.bear.active{background:#dc2626;color:#fff}
+  .btn.turn.active{background:#7c3aed;color:#fff}
   input[type=text],input[type=password],select{padding:7px 10px;border:1px solid #cbd5e1;border-radius:8px;font-size:13px;background:#fff}
   table{width:100%;border-collapse:collapse;font-size:12px}
   th{text-align:left;padding:8px 7px;background:#f8fafc;color:#475569;font-size:11px;text-transform:uppercase;border-bottom:1px solid #e2e8f0;white-space:nowrap}
@@ -1947,9 +2552,11 @@ HTML_PAGE = """<!DOCTYPE html>
   .score-box{display:inline-block;min-width:30px;text-align:center;padding:3px 6px;border-radius:6px;font-weight:800;color:#fff}
   .s-fall{background:#dc2626}.s-weak{background:#f97316}.s-mid{background:#64748b}.s-strong{background:#22c55e}.s-up{background:#15803d}
   .tag{font-size:10px;font-weight:800;padding:3px 7px;border-radius:99px;display:inline-block}
-  .t-fall{background:#fee2e2;color:#b91c1c}.t-up{background:#dcfce7;color:#15803d}.t-mid{background:#f1f5f9;color:#475569}.t-warn{background:#fef3c7;color:#92400e}.t-ml{background:#dbeafe;color:#1d4ed8}
+  .t-fall{background:#fee2e2;color:#b91c1c}.t-up{background:#dcfce7;color:#15803d}.t-mid{background:#f1f5f9;color:#475569}.t-warn{background:#fef3c7;color:#92400e}.t-ml{background:#dbeafe;color:#1d4ed8}.t-aplus{background:#7c3aed;color:#fff}
   .blink{animation:pulse 1.4s infinite}
   @keyframes pulse{0%{opacity:1}50%{opacity:.45}100%{opacity:1}}
+  @keyframes cmpBlink{0%{opacity:1;transform:scale(1)}50%{opacity:0.25;transform:scale(1.55)}100%{opacity:1;transform:scale(1)}}
+  .cmp-halo{animation:cmpBlink 1.1s ease-in-out infinite;transform-box:fill-box;transform-origin:center}
   .pos{color:#15803d;font-weight:700}.neg{color:#dc2626;font-weight:700}
   .sym-link{color:#0f172a;text-decoration:none;font-weight:800}.sym-link:hover{color:#0284c7;text-decoration:underline}
   .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px;margin-bottom:12px}
@@ -1961,11 +2568,14 @@ HTML_PAGE = """<!DOCTYPE html>
   .ai-card{background:linear-gradient(135deg,#0f172a 0%,#1e1b4b 100%);color:#f8fafc;border-radius:12px;padding:14px;margin-bottom:12px;display:none}
   .ai-body{font-size:13px;line-height:1.55;margin-top:10px;white-space:pre-wrap;color:#e2e8f0}
   .ai-body strong{color:#38bdf8}
+  .of-split{display:grid;grid-template-columns:1.6fr 1fr;gap:12px}
+  @media(max-width:860px){.of-split{grid-template-columns:1fr}}
+  .dom-bar{height:14px;border-radius:4px;display:inline-block;vertical-align:middle}
 </style>
 </head>
 <body>
 <header>
-  <div class="brand">Quant<span>Flow</span> v7.9.2</div>
+  <div class="brand">Quant<span>Flow</span> v8.4</div>
   <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
     <button class="btn" style="background:#7c3aed;color:#fff;padding:5px 10px" onclick="toggleAiBrief()">&#129302; AI Brief</button>
     <span class="badge {{ 'ok' if connected else 'off' }}">{{ 'FYERS LIVE' if connected else 'NOT CONNECTED' }}</span>
@@ -1984,12 +2594,14 @@ HTML_PAGE = """<!DOCTYPE html>
 </header>
 
 <nav>
-  <button class="tab-btn active" onclick="switchTab('flow',this)">🔥 Intraday 10-Point Flow</button>
-  <button class="tab-btn" onclick="switchTab('desk',this)">📊 Option Pressure Desk</button>
+  <button class="tab-btn active" onclick="switchTab('flow',this)">🔥 Intraday Flow</button>
+  <button class="tab-btn" onclick="switchTab('desk',this)">📊 Option Desk</button>
+  <button class="tab-btn" onclick="switchTab('of',this)">🌊 Order Flow</button>
+  <button class="tab-btn" onclick="switchTab('regime',this)">🧠 Regime &amp; Squeeze ML</button>
   <button class="tab-btn" onclick="switchTab('rev',this)">🔄 Reversal Radar</button>
-  <button class="tab-btn" onclick="switchTab('radar',this)">🔮 ML Next Day Radar</button>
+  <button class="tab-btn" onclick="switchTab('radar',this)">🔮 Next Day ML</button>
   <button class="tab-btn" onclick="switchTab('sector',this)">🧭 Sector Matrix</button>
-  <button class="tab-btn" onclick="switchTab('struct',this)">📐 Market Structure</button>
+  <button class="tab-btn" onclick="switchTab('struct',this)">📐 Structure</button>
 </nav>
 
 <div class="wrap">
@@ -1997,8 +2609,8 @@ HTML_PAGE = """<!DOCTYPE html>
   <div id="aiBriefBox" class="ai-card">
     <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px">
       <div>
-        <strong style="font-size:15px;color:#fff">&#129504; Deep-Thinking AI Market Brief (6-Tab Confluence + Live News)</strong>
-        <div id="aiBriefMsg" style="font-size:11.5px;color:#93c5fd;margin-top:2px">Click 'Run Deep Analysis' to synthesize all 6 tabs + today's news.</div>
+        <strong style="font-size:15px;color:#fff">&#129504; Deep-Thinking AI Market Brief (7-Tab Confluence + Live News)</strong>
+        <div id="aiBriefMsg" style="font-size:11.5px;color:#93c5fd;margin-top:2px">Click 'Run Deep Analysis' to synthesize all tabs + today's news.</div>
       </div>
       <div style="display:flex;gap:6px">
         {% if admin %}<button class="btn" style="background:#0284c7;color:#fff" onclick="runAiBrief()">&#9889; Run Deep Analysis</button>{% endif %}
@@ -2019,7 +2631,7 @@ HTML_PAGE = """<!DOCTYPE html>
   </div>
   {% endif %}
 
-  <!-- TAB 1: INTRADAY 10-POINT FLOW + 9:30 ML SNIPER -->
+  <!-- TAB 1: INTRADAY 10-POINT FLOW (UNTOUCHED) -->
   <div id="view-flow" class="view active">
     <div class="card">
       <div class="controls">
@@ -2061,7 +2673,35 @@ HTML_PAGE = """<!DOCTYPE html>
     </div>
   </div>
 
-  <!-- TAB 3: 2-DAY OPTION REVERSAL SNIPER -->
+  <!-- TAB 3: LIVE ORDER FLOW, CONTROL SUMMARY, DIVERGENCE & ICEBERG -->
+  <div id="view-of" class="view">
+    <div class="card">
+      <div class="controls" style="margin-bottom:4px">
+        <button class="btn of-btn active" onclick="pickOf('NIFTY',this)">NIFTY FUT</button>
+        <button class="btn of-btn" onclick="pickOf('BANKNIFTY',this)">BANKNIFTY FUT</button>
+        <button class="btn of-btn" onclick="pickOf('RELIANCE',this)">RELIANCE</button>
+        <button class="btn of-btn" onclick="pickOf('HDFCBANK',this)">HDFCBANK</button>
+        <input id="ofSym" type="text" value="NIFTY" style="width:110px;font-weight:700" placeholder="F&O Symbol">
+        <button id="ofToggleBtn" class="btn" style="background:#16a34a;color:#fff" onclick="toggleOfLive()">&#9654; Start Live</button>
+        <span id="ofMeta" style="font-size:11.5px;color:#64748b;margin-left:auto">Select instrument &amp; click Start Live (Fyers 5-Depth)</span>
+      </div>
+    </div>
+    <div id="ofOut"></div>
+  </div>
+
+  <!-- TAB 4: GMM REGIME ML + 3-MODEL ENSEMBLE SQUEEZE ML -->
+  <div id="view-regime" class="view">
+    <div class="card">
+      <div class="controls" style="margin-bottom:4px">
+        <strong style="font-size:15px">🧠 GMM Regime ML + 3-Model Ensemble Squeeze ML</strong>
+        <button class="btn" style="background:#0284c7;color:#fff;margin-left:auto" onclick="runRegime()">&#9889; Scan Regime &amp; Squeeze</button>
+      </div>
+      <div id="regimeMsg" style="font-size:12px;color:#0284c7;font-weight:700">Auto-runs at 3:35 PM IST (or click Scan Regime &amp; Squeeze).</div>
+    </div>
+    <div id="regimeOut"></div>
+  </div>
+
+  <!-- TAB 5: 2-DAY OPTION REVERSAL SNIPER -->
   <div id="view-rev" class="view">
     <div class="card">
       <div class="controls" style="margin-bottom:4px">
@@ -2073,11 +2713,11 @@ HTML_PAGE = """<!DOCTYPE html>
     <div id="revOut"></div>
   </div>
 
-  <!-- TAB 4: ML NEXT DAY RADAR -->
+  <!-- TAB 6: ML NEXT DAY RADAR (TRIPLE-BARRIER) -->
   <div id="view-radar" class="view">
     <div class="card">
       <div class="controls" style="margin-bottom:4px">
-        <strong style="font-size:15px">🔮 ML Next Day Radar (Auto-Champion: Logistic vs GBoost)</strong>
+        <strong style="font-size:15px">🔮 ML Next Day Radar (Triple-Barrier 1.5R + Edge Filter)</strong>
         <button class="btn" style="background:#0284c7;color:#fff;margin-left:auto" onclick="runRadar()">Run ML Radar</button>
       </div>
       <div id="radarMsg" style="font-size:12px;color:#0284c7;font-weight:700">Auto-runs at 3:35 PM IST.</div>
@@ -2085,7 +2725,7 @@ HTML_PAGE = """<!DOCTYPE html>
     <div id="radarOut"></div>
   </div>
 
-  <!-- TAB 5: SECTOR MATRIX -->
+  <!-- TAB 7: SECTOR MATRIX -->
   <div id="view-sector" class="view">
     <div class="card">
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
@@ -2101,18 +2741,19 @@ HTML_PAGE = """<!DOCTYPE html>
     </div>
   </div>
 
-  <!-- TAB 6: MARKET STRUCTURE (WEEKLY + 3H ZIGZAG) -->
+  <!-- TAB 8: MARKET STRUCTURE (v8.4: AUTO 3H BOS/CHoCH FILTER + LIVE 15M BLINKING CMP) -->
   <div id="view-struct" class="view">
     <div class="card">
       <div class="controls" style="margin-bottom:6px">
-        <strong style="font-size:15px">📐 Market Structure (Auto EOD 3:35 PM)</strong>
-        <button class="btn" style="background:#0284c7;color:#fff;margin-left:auto" onclick="runStruct()">Scan Weekly Structure</button>
+        <strong style="font-size:15px">📐 Market Structure (Weekly + Auto 3H BOS/CHoCH + Live 15m CMP)</strong>
+        <button class="btn" style="background:#0284c7;color:#fff;margin-left:auto" onclick="runStruct()">Scan Weekly + 3H</button>
       </div>
-      <div id="structMsg" style="font-size:11.5px;color:#0284c7;font-weight:700;margin-bottom:10px">Auto-runs at 3:35 PM IST (shares cache with ML Radar).</div>
+      <div id="structMsg" style="font-size:11.5px;color:#0284c7;font-weight:700;margin-bottom:10px">Auto-runs at 3:35 PM IST (scans Weekly + top Discount/Premium 3H BOS/CHoCH).</div>
       <div class="controls">
         <button class="btn bull active" onclick="setStructTrend('BULLISH',this)">🟢 Bullish (Weekly)</button>
         <button class="btn bear" onclick="setStructTrend('BEARISH',this)">🔴 Bearish (Weekly)</button>
         <button class="btn" onclick="setStructTrend('ALL',this)">All</button>
+        <button id="btnH3Turn" class="btn turn" onclick="toggleH3Turn(this)">⚡ 3H Turn / Aligned Only</button>
         <select id="structWave" onchange="renderStruct()">
           <option value="ALL">All Waves (RUN + Pullback)</option>
           <option value="PULLBACK">Pullback Only</option>
@@ -2123,19 +2764,19 @@ HTML_PAGE = """<!DOCTYPE html>
     </div>
 
     <div id="structChartCard" class="card" style="display:none">
-      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+      <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:6px;margin-bottom:8px">
         <strong id="structChartTitle" style="font-size:14px">Weekly + 3H Structure Diagram</strong>
-        <button class="btn" onclick="document.getElementById('structChartCard').style.display='none'">Close</button>
+        <button class="btn" onclick="closeStructDetail()">Close</button>
       </div>
       <div id="structChartBody"></div>
     </div>
 
     <div class="card">
-      <div style="font-size:11px;color:#64748b;margin-bottom:8px">Click any stock row to open its live <strong>Weekly (Black) + 3H (Red) Zigzag</strong> diagram.</div>
+      <div style="font-size:11px;color:#64748b;margin-bottom:8px">Click any stock row to open its live <strong>Weekly (Black) + 3H (Red) Zigzag</strong> with <strong>Live Blinking CMP</strong> (🟢 15m HH-HL / 🔴 15m LH-LL).</div>
       <div style="overflow-x:auto">
         <table>
-          <thead><tr><th>Stock</th><th>Weekly Trend</th><th>Wave State</th><th>W-RUN 50% EQ</th><th>Zone</th><th>Leg Start</th><th>LTP</th></tr></thead>
-          <tbody id="structBody"><tr><td colspan="7" style="text-align:center;padding:20px;color:#64748b">Click "Scan Weekly Structure" above to load stocks...</td></tr></tbody>
+          <thead><tr><th>Stock</th><th>Weekly Trend</th><th>Wave State</th><th>3H Turn / BOS-CHoCH</th><th>W-RUN 50% EQ</th><th>Zone</th><th>Leg Start</th><th>LTP</th></tr></thead>
+          <tbody id="structBody"><tr><td colspan="8" style="text-align:center;padding:20px;color:#64748b">Click "Scan Weekly + 3H" above to load stocks...</td></tr></tbody>
         </table>
       </div>
     </div>
@@ -2143,7 +2784,9 @@ HTML_PAGE = """<!DOCTYPE html>
 </div>
 
 <script>
-let FLOW_ROWS = [], SECTORS = [], STRUCT_ROWS = [], DESK_SUB = 'table', STRUCT_TREND = 'BULLISH', ACTIVE_TAB = 'flow';
+let FLOW_ROWS = [], SECTORS = [], STRUCT_ROWS = [], DESK_SUB = 'table', STRUCT_TREND = 'BULLISH', H3_TURN_ONLY = false, ACTIVE_TAB = 'flow';
+let OF_LIVE = false, OF_TIMER = null;
+let OPEN_STRUCT = null, STRUCT_LIVE_TIMER = null;
 
 async function toggleShare(){
   const r = await fetch('/api/toggle_share', {method:'POST'});
@@ -2188,6 +2831,8 @@ function switchTab(t, btn){
   document.querySelectorAll('.view').forEach(v=>v.classList.remove('active'));
   document.getElementById('view-'+t).classList.add('active');
   if(t === 'desk') fetchDesk(false, false);
+  if(t === 'of') fetchOrderFlow();
+  if(t === 'regime') pollRegime();
   if(t === 'rev') pollRev();
   if(t === 'radar') pollRadar();
   if(t === 'struct') pollStruct();
@@ -2200,11 +2845,165 @@ function pickIdx(sym, btn){
   fetchDesk(false, false);
 }
 
+function pickOf(sym, btn){
+  document.querySelectorAll('.of-btn').forEach(b=>b.classList.remove('active'));
+  if(btn) btn.classList.add('active');
+  document.getElementById('ofSym').value = sym;
+  fetchOrderFlow();
+}
+
+function toggleOfLive(){
+  OF_LIVE = !OF_LIVE;
+  const btn = document.getElementById('ofToggleBtn');
+  btn.style.background = OF_LIVE ? '#dc2626' : '#16a34a';
+  btn.innerText = OF_LIVE ? '⏹ Stop Live' : '▶ Start Live';
+  if(OF_LIVE){
+    fetchOrderFlow();
+    OF_TIMER = setInterval(() => { if(ACTIVE_TAB === 'of' && OF_LIVE) fetchOrderFlow(); }, 2000);
+  } else if(OF_TIMER){
+    clearInterval(OF_TIMER); OF_TIMER = null;
+  }
+}
+
+async function fetchOrderFlow(){
+  const sym = document.getElementById('ofSym').value.trim().toUpperCase() || 'NIFTY';
+  try{
+    const r = await fetch(`/api/orderflow?sym=${encodeURIComponent(sym)}`);
+    const d = await r.json();
+    if(d.error){ document.getElementById('ofMeta').innerText = d.error; return; }
+    document.getElementById('ofMeta').innerText = `${d.fyers_sym} • Updated ${d.at} IST`;
+    renderOrderFlow(d);
+  }catch(e){}
+}
+
+function renderOrderFlow(d){
+  const maxQ = Math.max(1, ...d.bids.map(x=>x.v), ...d.asks.map(x=>x.v));
+  const askHtml = d.asks.map(x => `
+    <tr>
+      <td class="neg"><strong>${x.p}</strong></td>
+      <td>${fmt(x.v)}</td>
+      <td style="width:45%"><span class="dom-bar" style="width:${Math.max(6, Math.round(x.v/maxQ*100))}%;background:#ef4444"></span> ${x.wall?'<span class="tag t-fall">WALL</span>':''}</td>
+      <td style="color:#64748b">${x.o}</td>
+    </tr>`).join('');
+  const bidHtml = d.bids.map(x => `
+    <tr>
+      <td class="pos"><strong>${x.p}</strong></td>
+      <td>${fmt(x.v)}</td>
+      <td style="width:45%"><span class="dom-bar" style="width:${Math.max(6, Math.round(x.v/maxQ*100))}%;background:#22c55e"></span> ${x.wall?'<span class="tag t-up">WALL</span>':''}</td>
+      <td style="color:#64748b">${x.o}</td>
+    </tr>`).join('');
+
+  const ticks = d.ticks || [];
+  const W = 600, H = 280, P = 38, DH = 44;
+  const chartH = H - DH;
+  const wallPs = [...d.bids.filter(x=>x.wall).map(x=>x.p), ...d.asks.filter(x=>x.wall).map(x=>x.p)];
+  const allP = [...ticks.map(x=>x.p), ...wallPs, d.ltp];
+  const mn = Math.min(...allP) - 1, mx = Math.max(...allP) + 1;
+  const rng = Math.max(mx - mn, 0.5);
+  const X = i => P + (ticks.length > 1 ? (i / (ticks.length - 1)) * (W - 2*P) : (W - 2*P)/2);
+  const Y = p => chartH - P - ((p - mn) / rng) * (chartH - 2*P);
+
+  const wallBands = [
+    ...d.asks.filter(x=>x.wall).map(x => `<rect x="${P}" y="${(Y(x.p)-5).toFixed(1)}" width="${W-2*P}" height="10" fill="rgba(239,68,68,0.16)"/><text x="${P+4}" y="${(Y(x.p)+3).toFixed(1)}" font-size="9" font-weight="700" fill="#b91c1c">HEAVY ASK WALL: ${fmt(x.v)}</text>`),
+    ...d.bids.filter(x=>x.wall).map(x => `<rect x="${P}" y="${(Y(x.p)-5).toFixed(1)}" width="${W-2*P}" height="10" fill="rgba(34,197,94,0.16)"/><text x="${P+4}" y="${(Y(x.p)+3).toFixed(1)}" font-size="9" font-weight="700" fill="#15803d">HEAVY BID WALL: ${fmt(x.v)}</text>`)
+  ].join('');
+
+  const pLine = ticks.map((t,i) => `${X(i).toFixed(1)},${Y(t.p).toFixed(1)}`).join(' ');
+  const markers = ticks.map((t,i) => {
+    if(!t.evt) return '';
+    const cx = X(i).toFixed(1), cy = Y(t.p).toFixed(1);
+    if(t.evt.type === 'ICEBERG'){
+      return `<polygon points="${cx},${cy-7} ${Number(cx)+6},${cy} ${cx},${Number(cy)+7} ${Number(cx)-6},${cy}" fill="#7c3aed"/><text x="${cx}" y="${cy-10}" text-anchor="middle" font-size="9" font-weight="800" fill="#7c3aed">ICEBERG</text>`;
+    }
+    const col = t.evt.side === 'BULL' ? '#16a34a' : '#dc2626';
+    return `<circle cx="${cx}" cy="${cy}" r="6" fill="${col}" fill-opacity="0.35" stroke="${col}" stroke-width="2"/><text x="${cx}" y="${cy-9}" text-anchor="middle" font-size="8.5" font-weight="800" fill="${col}">ABS</text>`;
+  }).join('');
+
+  const maxD = Math.max(1, ...ticks.map(t => Math.abs(t.d || 0)));
+  const midY = chartH + DH / 2;
+  const barW = Math.max(3, Math.floor((W - 2*P) / Math.max(ticks.length, 20)) - 1);
+  const deltaBars = ticks.map((t,i) => {
+    if(!t.d) return '';
+    const bh = Math.max(2, (Math.abs(t.d) / maxD) * (DH/2 - 4));
+    const y = t.d > 0 ? midY - bh : midY;
+    const col = t.d > 0 ? '#16a34a' : '#dc2626';
+    return `<rect x="${(X(i) - barW/2).toFixed(1)}" y="${y.toFixed(1)}" width="${barW}" height="${bh.toFixed(1)}" fill="${col}" rx="1"/>`;
+  }).join('');
+
+  const alertsHtml = (d.alerts && d.alerts.length)
+    ? d.alerts.map(a => `<div style="font-size:11.5px;padding:4px 0;border-bottom:1px solid #f1f5f9">${a}</div>`).join('')
+    : '<div style="font-size:11.5px;color:#64748b">Listening for live Absorption &amp; Iceberg orders...</div>';
+
+  const ctrl = d.control || {label:'WAITING', cls:'t-mid', reason:''};
+  const divHtml = d.divergence ? `<div style="margin-top:6px;font-size:12px;font-weight:800;color:#b91c1c;background:#fee2e2;padding:6px 10px;border-radius:8px">${d.divergence}</div>` : '';
+
+  document.getElementById('ofOut').innerHTML = `
+    <div class="card" style="padding:11px 14px;border-left:4px solid #0284c7">
+      <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px">
+        <span class="tag ${ctrl.cls}" style="font-size:12px;padding:4px 10px">${ctrl.label}</span>
+        <span style="font-size:12.5px;color:#334155;font-weight:600">${ctrl.reason}</span>
+      </div>
+      ${divHtml}
+    </div>
+    <div class="grid">
+      <div class="stat-box"><div class="stat-lbl">LTP (${d.sym})</div><div class="stat-val">&#8377;${fmt(d.ltp)}</div></div>
+      <div class="stat-box"><div class="stat-lbl">Net Delta</div><div class="stat-val ${d.net_delta>=0?'pos':'neg'}">${d.net_delta>0?'+':''}${fmt(d.net_delta)}</div></div>
+      <div class="stat-box"><div class="stat-lbl">B/A Imbalance</div><div class="stat-val ${d.imbalance>=0?'pos':'neg'}">${d.imbalance>0?'+':''}${d.imbalance}%</div></div>
+      <div class="stat-box"><div class="stat-lbl">Icebergs</div><div class="stat-val" style="color:#7c3aed">${d.iceberg_cnt}</div></div>
+      <div class="stat-box"><div class="stat-lbl">Absorptions</div><div class="stat-val" style="color:#0284c7">${d.abs_cnt}</div></div>
+    </div>
+    <div class="of-split">
+      <div class="card">
+        <div style="font-size:12px;font-weight:700;margin-bottom:6px">LIVE ORDER FLOW, LIQUIDITY WALLS &amp; DELTA BARS</div>
+        <svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto;background:#ffffff;border:1px solid #e2e8f0;border-radius:10px">
+          ${wallBands}
+          ${ticks.length >= 2 ? `<polyline fill="none" stroke="#0f172a" stroke-width="2" points="${pLine}"/>` : ''}
+          ${markers}
+          <line x1="${P}" y1="${chartH}" x2="${W-P}" y2="${chartH}" stroke="#e2e8f0"/>
+          <line x1="${P}" y1="${midY}" x2="${W-P}" y2="${midY}" stroke="#cbd5e1" stroke-dasharray="2,2"/>
+          ${deltaBars}
+          <text x="4" y="${P+4}" font-size="9.5" fill="#64748b">${mx.toFixed(1)}</text>
+          <text x="4" y="${chartH-P+4}" font-size="9.5" fill="#64748b">${mn.toFixed(1)}</text>
+          <text x="4" y="${midY+3}" font-size="8.5" fill="#64748b">DELTA</text>
+        </svg>
+      </div>
+      <div>
+        <div class="card">
+          <div style="font-size:12px;font-weight:700;margin-bottom:6px">DEPTH OF MARKET (5-LEVEL DOM)</div>
+          <table>
+            <thead><tr><th>Price</th><th>Qty</th><th>Liquidity Bar</th><th>Ord</th></tr></thead>
+            <tbody>
+              ${askHtml}
+              <tr style="background:#0f172a;color:#fff;font-weight:800"><td colspan="2">LTP: &#8377;${d.ltp}</td><td colspan="2">Spread: ${d.spread}</td></tr>
+              ${bidHtml}
+            </tbody>
+          </table>
+        </div>
+        <div class="card">
+          <div style="font-size:12px;font-weight:700;margin-bottom:6px">LIVE DETECTED ALERTS</div>
+          <div style="max-height:140px;overflow-y:auto">${alertsHtml}</div>
+        </div>
+      </div>
+    </div>`;
+}
+
 function setStructTrend(tr, btn){
   STRUCT_TREND = tr;
-  document.querySelectorAll('#view-struct .controls:last-child .btn').forEach(b=>b.classList.remove('active'));
+  document.querySelectorAll('#view-struct .controls:last-child .btn:not(.turn)').forEach(b=>b.classList.remove('active'));
   btn.classList.add('active');
   renderStruct();
+}
+
+function toggleH3Turn(btn){
+  H3_TURN_ONLY = !H3_TURN_ONLY;
+  btn.classList.toggle('active', H3_TURN_ONLY);
+  renderStruct();
+}
+
+function closeStructDetail(){
+  document.getElementById('structChartCard').style.display = 'none';
+  OPEN_STRUCT = null;
+  if(STRUCT_LIVE_TIMER){ clearInterval(STRUCT_LIVE_TIMER); STRUCT_LIVE_TIMER = null; }
 }
 
 function setDeskSub(sub){
@@ -2229,7 +3028,62 @@ function jumpSector(sec){
 
 const fmt = n => n == null ? '–' : n.toLocaleString('en-IN');
 const scCls = s => s<=22?'s-fall':s<=38?'s-weak':s>=78?'s-up':s>=62?'s-strong':'s-mid';
-const sigCls = s => !s?'t-mid':/SNIPER/.test(s)?'t-ml':/BROKEN|COVERING|UNWIND/.test(s)?'t-warn':/UP|RISE/.test(s)?'t-up':'t-fall';
+const sigCls = s => !s?'t-mid':/A\+/.test(s)?'t-aplus':/SNIPER/.test(s)?'t-ml':/BROKEN|COVERING|UNWIND/.test(s)?'t-warn':/UP|RISE/.test(s)?'t-up':'t-fall';
+
+async function runRegime(){
+  await fetch('/api/regime', {method:'POST'});
+  pollRegime();
+}
+
+async function pollRegime(){
+  const r = await fetch('/api/regime');
+  const d = await r.json();
+  document.getElementById('regimeMsg').innerText = d.msg;
+  if(d.regime){
+    const reg = d.regime;
+    const sq = d.squeezes || [];
+    document.getElementById('regimeOut').innerHTML = `
+      <div class="card">
+        <div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-bottom:8px">
+          <span class="tag ${reg.cls}" style="font-size:13px;padding:5px 12px">${reg.label}</span>
+          <span class="tag t-up">Trending: ${reg.p_trend}%</span>
+          <span class="tag t-warn">Chop/Seller: ${reg.p_chop}%</span>
+          <span class="tag t-ml">Volatile: ${reg.p_vol}%</span>
+          <span style="font-size:11px;color:#64748b;margin-left:auto">Updated ${d.at}</span>
+        </div>
+        <p style="margin:0 0 12px;font-size:13px;color:#334155;font-weight:600">${reg.plan}</p>
+        <div class="grid">
+          <div class="stat-box"><div class="stat-lbl">10D Efficiency (ER)</div><div class="stat-val">${reg.er10}</div></div>
+          <div class="stat-box"><div class="stat-lbl">ATR5 / ATR20</div><div class="stat-val">${reg.vol_ratio}x</div></div>
+          <div class="stat-box"><div class="stat-lbl">India VIX</div><div class="stat-val">${fmt(reg.vix)}</div></div>
+          <div class="stat-box"><div class="stat-lbl">Market Breadth</div><div class="stat-val">${reg.breadth}</div></div>
+          <div class="stat-box"><div class="stat-lbl">ATM Straddle</div><div class="stat-val" style="font-size:13px">${reg.straddle}</div></div>
+        </div>
+      </div>
+      <div class="card">
+        <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:6px;margin-bottom:8px">
+          <h3 style="margin:0;font-size:14.5px">🔥 3-Model Ensemble Squeeze ML (HistGBoost + ExtraTrees + Logistic)</h3>
+          <span style="font-size:11.5px;color:#64748b;font-weight:600">${d.sq_hr || ''}</span>
+        </div>
+        <div style="overflow-x:auto"><table>
+          <thead><tr><th>Stock (TV)</th><th>Explode Prob %</th><th>Dir Bias</th><th>ATR Ratio</th><th>NR7</th><th>Weekly</th><th>LTP</th><th>Breakout Up / Down</th></tr></thead>
+          <tbody>${sq.length ? sq.map(x => `
+            <tr>
+              <td><a class="sym-link" href="https://in.tradingview.com/chart/?symbol=NSE%3A${encodeURIComponent(x.sym)}" target="_blank">${x.sym}</a><div style="font-size:10px;color:#64748b">${x.sector}</div></td>
+              <td><span class="score-box ${x.exp_prob>=55?'s-up':x.exp_prob>=45?'s-strong':'s-mid'}">${x.exp_prob}%</span></td>
+              <td><span class="tag ${x.bias==='BULL'?'t-up':'t-fall'}">${x.bias} ${x.b_conf}%</span></td>
+              <td>${x.comp}x</td>
+              <td>${x.nr7 ? '<span class="tag t-warn">NR7</span>' : '–'}</td>
+              <td style="font-size:10.5px;color:#475569">${x.w_tag}</td>
+              <td><strong>&#8377;${x.ltp}</strong></td>
+              <td style="font-size:11.5px"><span class="pos">&gt; &#8377;${x.up_trig}</span> / <span class="neg">&lt; &#8377;${x.dn_trig}</span></td>
+            </tr>`).join('') : `<tr><td colspan="8" style="text-align:center;padding:16px;color:#64748b">No tight volatility squeezes detected right now.</td></tr>`}
+          </tbody>
+        </table></div>
+      </div>`;
+  }
+  if(d.running) setTimeout(pollRegime, 4000);
+}
 
 async function trainIntraML(){
   const r = await fetch('/api/train_intra_ml', {method:'POST'});
@@ -2264,7 +3118,7 @@ function renderFlow(){
   let list = FLOW_ROWS.filter(x => (sec === 'ALL' || x.sector === sec) && (!q || x.sym.includes(q)));
   if(f === 'sig'){
     list = list.filter(x => x.sig);
-    list.sort((a,b) => (b.sig_at || '').localeCompare(a.sig_at || '') || (b.ml_prob || 0) - (a.ml_prob || 0));
+    list.sort((a,b) => (/A\+/.test(b.sig)?1:0) - (/A\+/.test(a.sig)?1:0) || (b.sig_at || '').localeCompare(a.sig_at || '') || (b.ml_prob || 0) - (a.ml_prob || 0));
   } else if(f === 'ml'){
     list = list.filter(x => x.ml_prob != null);
     list.sort((a,b) => (b.ml_prob || 0) - (a.ml_prob || 0));
@@ -2453,7 +3307,6 @@ async function pollDeskTicks(){
   }catch(e){}
 }
 
-// ---------- REVERSAL RADAR JS ----------
 async function runRev(retrain){
   await fetch('/api/reversals' + (retrain ? '?retrain=1' : ''), {method:'POST'});
   pollRev();
@@ -2531,7 +3384,6 @@ async function pollRadar(){
   if(d.running) setTimeout(pollRadar, 4000);
 }
 
-// ---------- MARKET STRUCTURE JS ----------
 async function runStruct(){
   await fetch('/api/structure', {method:'POST'});
   pollStruct();
@@ -2551,58 +3403,99 @@ function renderStruct(){
   const q = document.getElementById('structSearch').value.trim().toUpperCase();
   const list = STRUCT_ROWS.filter(x =>
     (STRUCT_TREND === 'ALL' || x.trend === STRUCT_TREND) &&
+    (!H3_TURN_ONLY || x.h3_turn) &&
     (wv === 'ALL' || x.wave === wv) &&
     (!q || x.sym.includes(q))
   );
   const tb = document.getElementById('structBody');
   if(!list.length){
-    tb.innerHTML = `<tr><td colspan="7" style="text-align:center;padding:20px;color:#64748b">No stocks match this filter (or click "Scan Weekly Structure" above).</td></tr>`;
+    tb.innerHTML = `<tr><td colspan="8" style="text-align:center;padding:20px;color:#64748b">No stocks match this filter (or click "Scan Weekly + 3H" above).</td></tr>`;
     return;
   }
-  tb.innerHTML = list.map(x => `
+  tb.innerHTML = list.map(x => {
+    const h3Cls = /TURN/.test(x.h3_badge||'') ? 't-aplus' : (x.h3_turn ? (x.trend==='BULLISH'?'t-up':'t-fall') : 't-mid');
+    return `
     <tr style="cursor:pointer" onclick="openStructDetail('${x.sym}')">
       <td><strong>${x.sym}</strong><div style="font-size:10px;color:#64748b">${x.sector}</div></td>
       <td><span class="tag ${x.trend==='BULLISH'?'t-up':'t-fall'}">${x.trend}</span></td>
       <td><span class="tag ${x.wave==='PULLBACK'?'t-warn':'t-mid'}">${x.wave}</span></td>
+      <td><span class="tag ${h3Cls}">${x.h3_badge || 'Click to scan'}</span></td>
       <td><strong>&#8377;${x.eq50}</strong></td>
       <td><span class="tag ${x.zone==='DISCOUNT'?'t-up':'t-fall'}">${x.zone}</span></td>
       <td style="color:#64748b">${x.leg_start}</td>
       <td><strong>&#8377;${x.ltp}</strong></td>
-    </tr>`).join('');
+    </tr>`;
+  }).join('');
 }
 
 async function openStructDetail(sym){
   const card = document.getElementById('structChartCard');
   card.style.display = 'block';
-  document.getElementById('structChartTitle').innerText = `Loading ${sym} Weekly + 3H Zigzag...`;
+  document.getElementById('structChartTitle').innerText = `Loading ${sym} Weekly + 3H + Live 15m CMP...`;
   document.getElementById('structChartBody').innerHTML = '';
   card.scrollIntoView({behavior:'smooth'});
   const r = await fetch(`/api/structure_detail?sym=${encodeURIComponent(sym)}`);
   const d = await r.json();
   if(d.error){ document.getElementById('structChartTitle').innerText = d.error; return; }
+  OPEN_STRUCT = d;
+  renderStructDetail(d);
+  pollStruct();
+  if(STRUCT_LIVE_TIMER) clearInterval(STRUCT_LIVE_TIMER);
+  STRUCT_LIVE_TIMER = setInterval(pollStructLive, 2000);
+}
+
+function renderStructDetail(d){
+  const m15Cls = d.m15_trend === 1 ? 't-up' : 't-fall';
+  const m15Dot = d.m15_trend === 1 ? '🟢' : '🔴';
   document.getElementById('structChartTitle').innerHTML = `
     <a class="sym-link" href="https://in.tradingview.com/chart/?symbol=NSE%3A${encodeURIComponent(d.sym)}" target="_blank">${d.sym} (TV)</a>
     &nbsp;<span class="tag ${d.trend==='BULLISH'?'t-up':'t-fall'}">W: ${d.trend} (${d.wave})</span>
     &nbsp;<span class="tag t-warn">${d.st3}</span>
+    &nbsp;<span id="m15LiveBadge" class="tag ${m15Cls}">${m15Dot} ${d.m15_label}</span>
     &nbsp;<span class="tag ${d.zone==='DISCOUNT'?'t-up':'t-fall'}">${d.zone} | EQ &#8377;${d.eq50}</span>`;
   document.getElementById('structChartBody').innerHTML = drawStructureSVG(d);
+}
+
+async function pollStructLive(){
+  if(ACTIVE_TAB !== 'struct' || !OPEN_STRUCT) return;
+  const card = document.getElementById('structChartCard');
+  if(!card || card.style.display === 'none') return;
+  try{
+    const r = await fetch(`/api/structure_live?sym=${encodeURIComponent(OPEN_STRUCT.sym)}`);
+    const live = await r.json();
+    if(!live.ok) return;
+    OPEN_STRUCT.ltp = live.ltp;
+    OPEN_STRUCT.m15_trend = live.m15_trend;
+    OPEN_STRUCT.m15_label = live.m15_label;
+    OPEN_STRUCT.ws = live.ws;
+    OPEN_STRUCT.at = live.at;
+    renderStructDetail(OPEN_STRUCT);
+  }catch(e){}
 }
 
 function drawStructureSVG(d){
   const wp = d.w_pivots || [], hp = d.h3_pivots || [];
   if(wp.length < 2) return '<p style="color:#64748b">Not enough pivot data.</p>';
-  const W = 640, H = 260, P = 42;
+  const W = 660, H = 270, PL = 42, PR = 98, PT = 34, PB = 34;
   const allTs = [...wp.map(x=>x.ts), ...hp.map(x=>x.ts)];
+  const minT = Math.min(...allTs);
+  const rawMaxT = Math.max(...allTs, minT + 86400);
+  const cmpTs = rawMaxT + Math.max((rawMaxT - minT) * 0.04, 43200);
+
   const allP = [...wp.map(x=>x.p), ...hp.map(x=>x.p), d.eq50, d.ltp];
-  const minT = Math.min(...allTs), maxT = Math.max(...allTs, minT + 86400);
   const minP = Math.min(...allP) * 0.985, maxP = Math.max(...allP) * 1.015;
-  const X = ts => P + ((ts - minT) / (maxT - minT)) * (W - 2*P);
-  const Y = p => H - P - ((p - minP) / Math.max(maxP - minP, 0.5)) * (H - 2*P);
+  const X = ts => PL + ((ts - minT) / Math.max(cmpTs - minT, 1)) * (W - PL - PR);
+  const Y = p => H - PB - ((p - minP) / Math.max(maxP - minP, 0.5)) * (H - PT - PB);
 
   const wLine = wp.map(x => `${X(x.ts).toFixed(1)},${Y(x.p).toFixed(1)}`).join(' ');
   const hLine = hp.map(x => `${X(x.ts).toFixed(1)},${Y(x.p).toFixed(1)}`).join(' ');
   const eqY = Y(d.eq50).toFixed(1);
-  const ltpY = Y(d.ltp).toFixed(1);
+  const cmpX = X(cmpTs).toFixed(1);
+  const cmpY = Y(d.ltp).toFixed(1);
+  const cmpCol = d.m15_trend === 1 ? '#16a34a' : '#dc2626';
+
+  const lastRef = hp.length ? hp[hp.length - 1] : wp[wp.length - 1];
+  const connLine = `<line x1="${X(lastRef.ts).toFixed(1)}" y1="${Y(lastRef.p).toFixed(1)}" x2="${cmpX}" y2="${cmpY}" stroke="${cmpCol}" stroke-width="1.5" stroke-dasharray="3,3"/>`;
 
   const wLabels = wp.map(x => `
     <circle cx="${X(x.ts).toFixed(1)}" cy="${Y(x.p).toFixed(1)}" r="3.2" fill="#0f172a"/>
@@ -2610,21 +3503,27 @@ function drawStructureSVG(d){
   `).join('');
 
   return `
-    <div style="font-size:11px;color:#475569;margin-bottom:6px">
-      <b style="color:#0f172a">&#8213; Weekly Zigzag</b> &nbsp;&nbsp;
-      <b style="color:#dc2626">&#8213; 3H Zigzag (Latest W Leg)</b> &nbsp;&nbsp;
-      <b style="color:#0284c7">- - W-RUN 50% EQ (&#8377;${d.eq50})</b> &nbsp;&nbsp;
-      <span>LTP: <b>&#8377;${d.ltp}</b></span>
+    <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;font-size:11px;color:#475569;margin-bottom:6px">
+      <span><b style="color:#0f172a">&#8213; Weekly Zigzag</b></span>
+      <span><b style="color:#dc2626">&#8213; 3H Zigzag (Latest W Leg)</b></span>
+      <span><b style="color:#0284c7">- - W-RUN 50% EQ (&#8377;${d.eq50})</b></span>
+      <span style="color:${cmpCol};font-weight:800">&#9679; LIVE CMP: &#8377;${d.ltp} (${d.m15_label})</span>
+      <span style="margin-left:auto;color:#64748b">${d.ws ? '⚡ WS Live' : 'Live'} • ${d.at || ''}</span>
     </div>
     <svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto;background:#ffffff;border:1px solid #e2e8f0;border-radius:10px">
-      <line x1="${P}" y1="${eqY}" x2="${W-P}" y2="${eqY}" stroke="#0284c7" stroke-width="1.8" stroke-dasharray="6,4"/>
-      <text x="${W-P+4}" y="${Number(eqY)+3}" font-size="9.5" font-weight="700" fill="#0284c7">50% EQ</text>
-      <line x1="${P}" y1="${ltpY}" x2="${W-P}" y2="${ltpY}" stroke="#94a3b8" stroke-width="1" stroke-dasharray="2,3"/>
+      <line x1="${PL}" y1="${eqY}" x2="${W-PR}" y2="${eqY}" stroke="#0284c7" stroke-width="1.8" stroke-dasharray="6,4"/>
+      <text x="${W-PR+6}" y="${Number(eqY)+3}" font-size="9.5" font-weight="700" fill="#0284c7">EQ ${d.eq50}</text>
+      <line x1="${PL}" y1="${cmpY}" x2="${cmpX}" y2="${cmpY}" stroke="${cmpCol}" stroke-width="1" stroke-dasharray="2,3" opacity="0.65"/>
       <polyline fill="none" stroke="#0f172a" stroke-width="2" points="${wLine}"/>
       ${hp.length >= 2 ? `<polyline fill="none" stroke="#dc2626" stroke-width="1.6" points="${hLine}"/>` : ''}
+      ${connLine}
       ${wLabels}
-      <text x="${P}" y="${H-10}" font-size="10" fill="#64748b">${wp[0].d}</text>
-      <text x="${W-P-30}" y="${H-10}" font-size="10" fill="#64748b">${wp[wp.length-1].d}</text>
+      <circle class="cmp-halo" cx="${cmpX}" cy="${cmpY}" r="9" fill="${cmpCol}" fill-opacity="0.28"/>
+      <circle cx="${cmpX}" cy="${cmpY}" r="4.5" fill="${cmpCol}" stroke="#ffffff" stroke-width="1.5"/>
+      <rect x="${Number(cmpX)+8}" y="${Number(cmpY)-9}" width="84" height="18" rx="4" fill="${cmpCol}"/>
+      <text x="${Number(cmpX)+50}" y="${Number(cmpY)+3.5}" text-anchor="middle" font-size="9.5" font-weight="800" fill="#ffffff">CMP &#8377;${d.ltp}</text>
+      <text x="${PL}" y="${H-10}" font-size="10" fill="#64748b">${wp[0].d}</text>
+      <text x="${W-PR-24}" y="${H-10}" font-size="10" fill="#64748b">NOW</text>
     </svg>`;
 }
 
