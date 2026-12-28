@@ -1,6 +1,7 @@
 flask
-requests
 gunicorn
+requests
 numpy
-fyers-apiv3
 scikit-learn
+joblib
+fyers-apiv3
