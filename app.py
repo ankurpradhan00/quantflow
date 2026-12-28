@@ -1,9 +1,9 @@
-import os, re, json, time, math, hashlib, threading
+import os, re, gc, json, time, math, hashlib, threading
 from collections import deque, defaultdict
 from datetime import datetime, timedelta, timezone
 import numpy as np
 import requests
-from flask import Flask, request, redirect, jsonify, render_template_string, session
+from flask import Flask, request, redirect, jsonify, render_template_string, session, send_file
 
 try:
     from fyers_apiv3.FyersWebsocket import data_ws
@@ -26,6 +26,7 @@ CONFIG_FILE = "fyers_config.json"
 SHARE_FILE = "share_state.json"
 TRENDING_OI_FILE = "trending_oi_log.json"
 API_USAGE_FILE = "api_usage.json"
+MONTHLY_MAP_FILE = "monthly_map.json"
 IST = timezone(timedelta(hours=5, minutes=30))
 BASE = "https://api-t1.fyers.in"
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
@@ -75,10 +76,20 @@ WEIGHT = {"Buying": 0.5, "Writing": -1, "Covering": 1, "Exit": -0.5}
 S = {"rows": [], "sectors": [], "err": "", "at": "", "fno": {}, "idx_fut": {}, "fno_date": "", "nifty": 0.0}
 STRUCT = {"running": False, "msg": "Auto-runs at 3:35 PM IST (or click Scan Weekly + 3H)", "rows": [], "at": ""}
 REV = {
-    "running": False, "msg": "Option Reversal Sniper (Pure 1:2 Target-vs-SL Meta-ML)",
-    "mode": "IDLE", "at": "", "bull": [], "bear": [], "bull_hr": "", "bear_hr": ""
+    "running": False, "monthly_running": False,
+    "msg": "APEX M+W+D Reversal Engine (1–5D Option Swing • Calibrated 3-Model ML + 3-Layer OI Buildup)",
+    "mode": "IDLE", "at": "", "bull": [], "bear": [],
+    "bull_hr": "", "bear_hr": "", "monthly_status": ""
 }
-REV_MODEL = {"date": "", "bull_clf": None, "bear_clf": None, "bull_hr": "", "bear_hr": ""}
+REV_MODEL = {
+    "date": "", "bull_fn": None, "bear_fn": None,
+    "bull_fast_fn": None, "bear_fast_fn": None,
+    "bull_hr": "", "bear_hr": "", "bull_edge": False, "bear_edge": False
+}
+MONTHLY_MAP = {}
+NIFTY_DAILY_CACHE = {"date": "", "bars": []}
+OI_DETAIL_CACHE = {}
+FUT_5D_CACHE = {}
 H1_SNIPER = {
     "running": False, "at": "", "mode": "IDLE",
     "msg": "D / 1H Swing Sniper (Weekly/Daily Zone + 1H Sweep + Futures OI + 1:2 Meta-ML)",
@@ -130,6 +141,22 @@ def fmt_lakh(val):
     return f"{sign}{lakh:.2f} L"
 
 # ---------- SHARE ON/OFF + ADMIN LOCK ----------
+def atomic_json_write(path, data):
+    tmp = path + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        os.replace(tmp, path)
+    except Exception:
+        pass
+
+def prune_old_caches():
+    """Keep Render RAM lean by dropping stale previous-day cache entries."""
+    td = today()
+    for store in (DAILY_CACHE, H1_CACHE, DESK_CACHE, HW_SPARK_CACHE, OI_DETAIL_CACHE, FUT_5D_CACHE):
+        for k in [k for k in list(store.keys()) if isinstance(k, tuple) and k and k[0] != td]:
+            store.pop(k, None)
+
 def load_share_state():
     if os.path.exists(SHARE_FILE):
         try:
@@ -139,11 +166,7 @@ def load_share_state():
             pass
 
 def save_share_state():
-    try:
-        with open(SHARE_FILE, "w") as f:
-            json.dump(SHARE_STATE, f)
-    except Exception:
-        pass
+    atomic_json_write(SHARE_FILE, SHARE_STATE)
 
 load_share_state()
 
@@ -242,11 +265,7 @@ def load_trending_oi():
             pass
 
 def save_trending_oi():
-    try:
-        with open(TRENDING_OI_FILE, "w") as f:
-            json.dump(TRENDING_OI, f)
-    except Exception:
-        pass
+    atomic_json_write(TRENDING_OI_FILE, TRENDING_OI)
 
 def maybe_reset_trending_oi():
     t = now()
@@ -282,11 +301,7 @@ def bump_api_usage(limit_hit=False):
         if limit_hit:
             API_USAGE["limit_hit_until"] = time.time() + 1800
         if limit_hit or API_USAGE["count"] % 5 == 0:
-            try:
-                with open(API_USAGE_FILE, "w") as f:
-                    json.dump({"date": API_USAGE["date"], "count": API_USAGE["count"]}, f)
-            except Exception:
-                pass
+            atomic_json_write(API_USAGE_FILE, {"date": API_USAGE["date"], "count": API_USAGE["count"]})
 
 load_api_usage()
 
@@ -310,8 +325,7 @@ def load_config():
     return cfg
 
 def save_config(cfg):
-    with open(CONFIG_FILE, "w") as f:
-        json.dump(cfg, f, indent=2)
+    atomic_json_write(CONFIG_FILE, cfg)
 
 def connected():
     cfg = load_config()
@@ -887,7 +901,6 @@ def h1_features_from_bars(bars, with_labels=True):
         stretch20 = (cl[i] - sma20) / atr
         pos40 = (cl[i] - lo40) / max(hi40 - lo40, 0.05)
 
-        # Rule-Engine Stage 1 Candidate Gates (only sweep/rejection/absorption at swing edges)
         bull_gate = (clv >= 0.55) and (
             bull_sw10 > 0 or bull_sw20 > 0
             or (lw_ratio >= 0.42 and cl[i] <= eq20)
@@ -899,7 +912,6 @@ def h1_features_from_bars(bars, with_labels=True):
             or (stretch20 >= 1.1 and cl[i] < o[i])
         )
 
-        # Efficiency of last 7 1H bars (~1 day) — low ER pullback = corrective exhaustion
         path7 = float(np.sum(np.abs(np.diff(cl[i-7:i+1])))) or 0.05
         er7 = abs(cl[i] - cl[i-7]) / path7
         log_rvol = math.log(max(rvol, 0.05))
@@ -961,7 +973,6 @@ def _pick_h1_zone_candidates(limit_total=32):
     """Select top stocks in valid Weekly/Daily Discount (Bull) or Premium (Bear) zones."""
     syms = sorted(fno())
     bull_pool, bear_pool = [], []
-    # Use WEEKLY_MAP if populated; otherwise build quickly from DAILY_CACHE (never flood API)
     for s in syms:
         w = WEEKLY_MAP.get(s)
         c_d = DAILY_CACHE.get((today(), s))
@@ -977,14 +988,12 @@ def _pick_h1_zone_candidates(limit_total=32):
         eq = float(w["eq50"] or ltp)
         dist_eq = (ltp - eq) / max(eq, 1.0) * 100.0
         if w["trend"] == "BULLISH" and ltp <= eq * 1.015:
-            # Prefer PULLBACK wave + deeper Discount (still controlled)
             prio = (0 if w["wave"] == "PULLBACK" else 1, abs(dist_eq + 2.0))
             bull_pool.append((prio, s, w))
         elif w["trend"] == "BEARISH" and ltp >= eq * 0.985:
             prio = (0 if w["wave"] == "PULLBACK" else 1, abs(dist_eq - 2.0))
             bear_pool.append((prio, s, w))
 
-    # If Structure wasn't scanned yet and cache is empty, fetch a balanced 30-stock daily sample
     if not bull_pool and not bear_pool:
         sample_syms = [s for s in syms if s in SECTOR][:30] or syms[:30]
         for n, s in enumerate(sample_syms):
@@ -1009,7 +1018,6 @@ def _pick_h1_zone_candidates(limit_total=32):
     bear_pool.sort(key=lambda x: x[0])
     half = limit_total // 2
     picked = [(s, w, "BULL") for _, s, w in bull_pool[:half]] + [(s, w, "BEAR") for _, s, w in bear_pool[:half]]
-    # Backfill if one side has fewer stocks
     if len(picked) < limit_total:
         used = {s for s, _, _ in picked}
         for _, s, w in bull_pool[half:]:
@@ -1029,7 +1037,7 @@ def _fit_h1_meta_side(rows, side_label):
     if len(uniq_ts) < 60:
         return None, "RuleOnly", f"Calibrating ({len(uniq_ts)} 1H bars)"
     split_ts = uniq_ts[int(len(uniq_ts) * 0.72)]
-    purge_sec = 5 * 86400  # ~35 1H bars / 5 calendar days purge
+    purge_sec = 5 * 86400
     tr = [r for r in rows if r[0] < split_ts - purge_sec]
     te = [r for r in rows if r[0] >= split_ts]
     if len(tr) < 80 or len(te) < 25:
@@ -1065,7 +1073,6 @@ def _fit_h1_meta_side(rows, side_label):
     best = None
     for nm, fn in cands:
         p = fn(X_te)
-        # Evaluate top 25% highest-conviction candidate events (simulating selective entry)
         k_top = max(10, int(len(p) * 0.25))
         idx = np.argsort(p)[-k_top:]
         hr = float(np.mean(y_te[idx]))
@@ -1074,7 +1081,6 @@ def _fit_h1_meta_side(rows, side_label):
             best = (nm, hr, avg_days, len(idx), fn)
 
     nm, hr, avg_d, cnt, _ = best
-    # Refit final champion on all resolved rows (after reporting untouched purged holdout metrics)
     X_all = np.array([r[1] for r in rows], float)
     y_all = np.array([r[2] for r in rows], int)
     if nm == "Logistic":
@@ -1142,12 +1148,10 @@ def h1_sniper_job(force_retrain=False):
         bull_cands, bear_cands = [], []
         nifty_chg = float(S.get("nifty") or 0)
         for s, (bars, w, pref_side) in live_bars_map.items():
-            # Check last 2 completed 1H candles so a fresh turn stays visible through the next hour
             feat_rows = h1_features_from_bars(bars, with_labels=False)
             if not feat_rows:
                 continue
             _, f, _, _, m = feat_rows[-1]
-            # Also check previous 1H candle if current bar isn't a gate trigger
             if not m["bull_gate"] and not m["bear_gate"] and len(bars) >= 62:
                 prev_rows = h1_features_from_bars(bars[:-1], with_labels=False)
                 if prev_rows:
@@ -1158,7 +1162,6 @@ def h1_sniper_job(force_retrain=False):
             rs = round(float(LIVE_OHLC[s][5]) - nifty_chg, 2) if s in LIVE_OHLC else 0.0
             w_tag = f"W-{w['trend'][:4]} {w['wave']}"
 
-            # Bullish Bottom Turn inside Weekly Discount
             if m["bull_gate"] and w["trend"] == "BULLISH":
                 prob = round(float(H1_MODEL["bull_fn"](np.array([f], float))[0]) * 100, 1) if H1_MODEL["bull_fn"] else None
                 tags = []
@@ -1180,7 +1183,6 @@ def h1_sniper_job(force_retrain=False):
                     "oi": None, "oi_tag": "–", "rank": rank
                 })
 
-            # Bearish Top Turn inside Weekly Premium
             if m["bear_gate"] and w["trend"] == "BEARISH":
                 prob = round(float(H1_MODEL["bear_fn"](np.array([f], float))[0]) * 100, 1) if H1_MODEL["bear_fn"] else None
                 tags = []
@@ -1205,7 +1207,6 @@ def h1_sniper_job(force_retrain=False):
         bull_top = sorted(bull_cands, key=lambda x: x["rank"], reverse=True)[:6]
         bear_top = sorted(bear_cands, key=lambda x: x["rank"], reverse=True)[:6]
 
-        # Stage 3: Live Rollover-Safe Futures OI confirmation on top picks only (fast!)
         for side_lbl, arr in (("BULL", bull_top), ("BEAR", bear_top)):
             for item in arr:
                 try:
@@ -1231,153 +1232,720 @@ def h1_sniper_job(force_retrain=False):
         H1_SNIPER["msg"] = f"1H Sniper Failed: {str(e)[:120]}"
     finally:
         H1_SNIPER["running"] = False
+        gc.collect()
 
-# ---------- 4. OPTION REVERSAL SNIPER (PURE 1:2 TARGET-VS-SL META-ML) ----------
-def rev_features_from_bars(bars, with_labels=True):
+# ---------- 4. APEX M+W+D OPTION REVERSAL ENGINE (1–5D HOLDING • CALIBRATED 3-MODEL ML + 3-LAYER OI BUILDUP) ----------
+def load_monthly_map():
+    if os.path.exists(MONTHLY_MAP_FILE):
+        try:
+            with open(MONTHLY_MAP_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, dict):
+                    MONTHLY_MAP.update(data)
+        except Exception:
+            pass
+
+def save_monthly_map():
+    tmp = MONTHLY_MAP_FILE + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(MONTHLY_MAP, f)
+        os.replace(tmp, MONTHLY_MAP_FILE)
+    except Exception:
+        pass
+
+load_monthly_map()
+
+def resample_monthly(daily):
+    months = {}
+    for ts, o, h, l, cl, v in daily:
+        dt = datetime.fromtimestamp(ts, IST)
+        mk = (dt.year, dt.month)
+        if mk not in months:
+            months[mk] = [int(ts), float(o), float(h), float(l), float(cl), float(v)]
+        else:
+            m = months[mk]
+            m[2] = max(m[2], float(h))
+            m[3] = min(m[3], float(l))
+            m[4] = float(cl)
+            m[5] += float(v)
+    return [months[k] for k in sorted(months.keys())]
+
+def analyze_monthly_from_daily(sym, daily, source="1Y"):
+    m_bars = resample_monthly(daily)
+    if len(m_bars) < 4:
+        return None
+    res = run_weekly_pine(m_bars, use_close=True)
+    if not res:
+        return None
+    ltp = round(float(daily[-1][4]), 2)
+    trend = "BULLISH" if res["w_trend"] == 1 else "BEARISH"
+    wave = "RUN" if res["w_dir"] == res["w_trend"] else "PULLBACK"
+    eq50 = round(float(res["eq50"]), 2)
+    zone = ("DISCOUNT" if ltp <= eq50 else "PREMIUM") if trend == "BULLISH" else ("PREMIUM" if ltp >= eq50 else "DISCOUNT")
+    return {
+        "trend": trend, "wave": wave, "eq50": eq50, "zone": zone,
+        "bars": len(m_bars), "src": source, "updated": today()
+    }
+
+def get_monthly_info(sym, daily_1y):
+    cur = MONTHLY_MAP.get(sym)
+    ltp = round(float(daily_1y[-1][4]), 2) if daily_1y else 0.0
+    if cur and cur.get("src") == "3Y" and cur.get("eq50"):
+        eq50 = float(cur["eq50"])
+        tr = cur["trend"]
+        zone = ("DISCOUNT" if ltp <= eq50 else "PREMIUM") if tr == "BULLISH" else ("PREMIUM" if ltp >= eq50 else "DISCOUNT")
+        out = dict(cur)
+        out["zone"] = zone
+        return out
+    info = analyze_monthly_from_daily(sym, daily_1y, source="1Y")
+    if info:
+        MONTHLY_MAP[sym] = info
+    return info
+
+def build_monthly_map_3y_job():
+    """Fetch 3Y daily candles (3 chunks/stock) ONCE per month to map deep Monthly BOS/CHoCH & 50% EQ."""
+    try:
+        syms = sorted(fno())
+        now_dt = now()
+        done_cnt = 0
+        for n, s in enumerate(syms):
+            if time.time() < API_USAGE.get("limit_hit_until", 0) or API_USAGE.get("count", 0) >= 4300:
+                REV["msg"] = f"3Y Monthly Map paused at {n}/{len(syms)} to protect FYERS daily quota (saved {done_cnt})."
+                break
+            REV["msg"] = f"Building 3Y Monthly Structure Map: {n+1}/{len(syms)} ({s})"
+            rows = {}
+            for chunk_i in range(3):
+                end_dt = now_dt - timedelta(days=chunk_i * 360)
+                beg_dt = end_dt - timedelta(days=359)
+                try:
+                    c = api(
+                        "/data/history", symbol=f"NSE:{s}-EQ", resolution="D", date_format="1",
+                        range_from=beg_dt.strftime("%Y-%m-%d"), range_to=end_dt.strftime("%Y-%m-%d"),
+                        cont_flag="1", oi_flag="0"
+                    ).get("candles", [])
+                    for r in c:
+                        rows[int(r[0])] = r
+                except Exception as ex:
+                    if "limit" in str(ex).lower() or "5,000" in str(ex):
+                        raise
+            full_daily = [rows[k] for k in sorted(rows)]
+            if len(full_daily) >= 120:
+                info = analyze_monthly_from_daily(s, full_daily, source="3Y")
+                if info:
+                    MONTHLY_MAP[s] = info
+                    done_cnt += 1
+        save_monthly_map()
+        c3y = sum(1 for v in MONTHLY_MAP.values() if v.get("src") == "3Y")
+        REV["monthly_status"] = f"3Y Monthly Map Ready ({c3y} stocks • Download & commit monthly_map.json to GitHub)"
+        REV["msg"] = f"3Y Monthly Structure built for {done_cnt} stocks! Click 'Scan M+W+D + OI' to rescore."
+    except Exception as e:
+        save_monthly_map()
+        REV["msg"] = f"Monthly Map note: {str(e)[:110]}"
+    finally:
+        REV["monthly_running"] = False
+
+def get_nifty_daily_cached():
+    if NIFTY_DAILY_CACHE["date"] == today() and len(NIFTY_DAILY_CACHE["bars"]) >= 60:
+        return NIFTY_DAILY_CACHE["bars"]
+    try:
+        c = candles("NSE:NIFTY50-INDEX", 365)
+        if len(c) >= 60:
+            NIFTY_DAILY_CACHE.update(date=today(), bars=c)
+            return c
+    except Exception:
+        pass
+    return NIFTY_DAILY_CACHE.get("bars", [])
+
+def causal_weekly_series(daily):
+    """Strictly causal bar-by-bar Weekly state machine over daily bars (ZERO look-ahead leakage)."""
+    n = len(daily)
+    out = [None] * n
+    w_trend = w_dir = 0
+    w_bos = False
+    w_ext = w_ref = w_last_piv = w_prev_h = w_prev_l = None
+    w_ext_blk = -1
+    run_start_p = run_end_p = None
+    run_dir = 0
+    blk = 0
+
+    cur_yk = None
+    wk_o = wk_h = wk_l = wk_c = None
+
+    def close_week(o, h, l, c, b_idx):
+        nonlocal w_trend, w_dir, w_bos, w_ext, w_ref, w_last_piv, w_prev_h, w_prev_l, w_ext_blk
+        nonlocal run_start_p, run_end_p, run_dir
+        if w_dir == 0:
+            w_trend = 1 if c >= o else -1
+            w_dir = w_trend
+            w_bos = True
+            w_last_piv = l if w_dir == 1 else h
+            w_prev_l, w_prev_h = l, h
+            w_ext = h if w_dir == 1 else l
+            w_ext_blk = b_idx
+            w_ref = l if w_dir == 1 else h
+            run_start_p, run_end_p, run_dir = w_last_piv, w_ext, w_dir
+        elif w_dir == 1:
+            if h > w_ext:
+                w_ext, w_ext_blk, w_ref = h, b_idx, l
+            if w_prev_h is not None and c > w_prev_h:
+                if w_trend == -1:
+                    w_trend = 1
+                w_bos = True
+            bear_choch = (w_trend == 1 and not w_bos and c < w_last_piv)
+            bear_pb = (c < w_ref)
+            if ((w_trend == -1 and bear_pb) or (w_trend == 1 and w_bos and bear_pb) or bear_choch) and b_idx > w_ext_blk:
+                if w_trend == 1 and not bear_choch:
+                    run_start_p, run_end_p, run_dir = w_last_piv, w_ext, 1
+                w_prev_h, w_last_piv = w_ext, w_ext
+                if bear_choch:
+                    w_trend, w_bos = -1, True
+                else:
+                    w_bos = False
+                w_dir, w_ext, w_ext_blk, w_ref = -1, l, b_idx, h
+                if w_dir == w_trend:
+                    run_start_p, run_end_p, run_dir = w_last_piv, w_ext, -1
+        elif w_dir == -1:
+            if l < w_ext:
+                w_ext, w_ext_blk, w_ref = l, b_idx, h
+            if w_prev_l is not None and c < w_prev_l:
+                if w_trend == 1:
+                    w_trend = -1
+                w_bos = True
+            bull_choch = (w_trend == -1 and not w_bos and c > w_last_piv)
+            bull_pb = (c > w_ref)
+            if ((w_trend == 1 and bull_pb) or (w_trend == -1 and w_bos and bull_pb) or bull_choch) and b_idx > w_ext_blk:
+                if w_trend == -1 and not bull_choch:
+                    run_start_p, run_end_p, run_dir = w_last_piv, w_ext, -1
+                w_prev_l, w_last_piv = w_ext, w_ext
+                if bull_choch:
+                    w_trend, w_bos = 1, True
+                else:
+                    w_bos = False
+                w_dir, w_ext, w_ext_blk, w_ref = 1, h, b_idx, l
+                if w_dir == w_trend:
+                    run_start_p, run_end_p, run_dir = w_last_piv, w_ext, 1
+
+    for i, bar in enumerate(daily):
+        ts, o, h, l, c = int(bar[0]), float(bar[1]), float(bar[2]), float(bar[3]), float(bar[4])
+        yk = datetime.fromtimestamp(ts, IST).isocalendar()[:2]
+        if cur_yk is None:
+            cur_yk, wk_o, wk_h, wk_l, wk_c = yk, o, h, l, c
+        elif yk != cur_yk:
+            close_week(wk_o, wk_h, wk_l, wk_c, blk)
+            blk += 1
+            cur_yk, wk_o, wk_h, wk_l, wk_c = yk, o, h, l, c
+        else:
+            wk_h, wk_l, wk_c = max(wk_h, h), min(wk_l, l), c
+
+        if w_dir != 0 and w_last_piv is not None and w_ext is not None:
+            if w_dir == 1:
+                lh = max(w_ext, wk_h)
+                ll = w_last_piv
+            else:
+                lh = w_last_piv
+                ll = min(w_ext, wk_l)
+            run_h = lh if w_dir == w_trend else (run_end_p if run_dir == 1 else run_start_p)
+            run_l = ll if w_dir == w_trend else (run_end_p if run_dir == -1 else run_start_p)
+            if run_h is not None and run_l is not None and run_h > run_l:
+                eq50 = 0.5 * (run_h + run_l)
+                leg_rng = max(run_h - run_l, 1e-6)
+                pb_depth = (run_h - c) / leg_rng if w_trend == 1 else (c - run_l) / leg_rng
+            else:
+                eq50, pb_depth = c, 0.5
+            out[i] = (
+                w_trend,
+                1.0 if (w_dir != w_trend) else 0.0,
+                eq50,
+                max(-0.5, min(1.5, pb_depth))
+            )
+    return out
+
+def compute_cross_sectional_maps(daily_by_sym, nifty_bars):
+    """Strictly causal per-day Nifty 1D/5D returns and Sector peer median 1D returns + breadth."""
+    nf_ret1, nf_ret5 = {}, {}
+    if nifty_bars and len(nifty_bars) >= 6:
+        na = np.array(nifty_bars, float)
+        for i in range(5, len(na)):
+            dstr = datetime.fromtimestamp(int(na[i, 0]), IST).strftime("%Y-%m-%d")
+            nf_ret1[dstr] = (na[i, 4] / max(na[i - 1, 4], 1e-6) - 1.0) * 100.0
+            nf_ret5[dstr] = (na[i, 4] / max(na[i - 5, 4], 1e-6) - 1.0) * 100.0
+
+    sec_day_rets = defaultdict(list)
+    for sym, bars in daily_by_sym.items():
+        sec = SECTOR.get(sym)
+        if not sec or len(bars) < 6:
+            continue
+        for i in range(1, len(bars)):
+            dstr = datetime.fromtimestamp(int(bars[i][0]), IST).strftime("%Y-%m-%d")
+            r1 = (float(bars[i][4]) / max(float(bars[i - 1][4]), 1e-6) - 1.0) * 100.0
+            sec_day_rets[(sec, dstr)].append(r1)
+
+    sec_med = {}
+    sec_breadth = {}
+    for k, vals in sec_day_rets.items():
+        if len(vals) >= 3:
+            sec_med[k] = float(np.median(vals))
+            sec_breadth[k] = sum(1 for x in vals if x > 0) / float(len(vals))
+    return nf_ret1, nf_ret5, sec_med, sec_breadth
+
+def apex_features_from_bars(sym, bars, cs_maps, with_labels=True):
+    """33-Feature Pure Non-Lagging M+W+D Feature Extractor (ZERO SMA/EMA/RSI)."""
     a = np.array(bars, float)
     if len(a) < 65:
         return []
     ts, o, h, l, cl, v = a[:, :6].T
-    tr = np.maximum(h[1:], cl[:-1]) - np.minimum(l[1:], cl[:-1])
+    tr = np.maximum(h[1:] - l[1:], np.maximum(np.abs(h[1:] - cl[:-1]), np.abs(l[1:] - cl[:-1])))
+    w_seq = causal_weekly_series(bars)
+    nf_ret1, nf_ret5, sec_med, sec_breadth = cs_maps
+    sec = SECTOR.get(sym)
+
     out = []
+    start_i = 55 if with_labels else len(cl) - 1
     end_i = len(cl) - 1 if with_labels else len(cl)
-    start_i = 60 if with_labels else len(cl) - 1
+
     for i in range(start_i, end_i):
-        atr = float(tr[i-14:i].mean()) or 1.0
+        wi = w_seq[i]
+        if wi is None:
+            continue
+        w_tr, w_pb, w_eq50, w_pb_depth = wi
+        atr = float(tr[i - 14:i].mean()) or max(cl[i] * 0.01, 0.5)
+        atr5 = float(tr[i - 5:i].mean()) or atr
+        atr20 = float(tr[i - 20:i].mean()) or atr
+        atr_pct = max(atr / max(cl[i], 1e-6) * 100.0, 0.25)
+
         rng = float(h[i] - l[i]) or 0.05
         clv = (cl[i] - l[i]) / rng
-        avg_v = float(v[i-20:i].mean()) + 1.0
-        rvol = float(v[i] + 1.0) / avg_v
-        sma20 = float(cl[i-20:i].mean())
-        sma50 = float(cl[i-50:i].mean())
-        lo5, hi5 = float(l[i-5:i].min()), float(h[i-5:i].max())
-        lo10, hi10 = float(l[i-10:i].min()), float(h[i-10:i].max())
-        lo20, hi20 = float(l[i-20:i].min()), float(h[i-20:i].max())
-        lo60, hi60 = float(l[i-60:i].min()), float(h[i-60:i].max())
-        eq20 = (hi20 + lo20) * 0.5
-        eq60 = (hi60 + lo60) * 0.5
+        prev_rng = float(h[i - 1] - l[i - 1]) or 0.05
+        prev_clv = (cl[i - 1] - l[i - 1]) / prev_rng
+        body_ratio = (cl[i] - o[i]) / rng
         lw_ratio = (min(o[i], cl[i]) - l[i]) / rng
         uw_ratio = (h[i] - max(o[i], cl[i])) / rng
-        bull_sw5 = float(l[i] < lo5 and cl[i] > lo5)
-        bull_sw10 = float(l[i] < lo10 and cl[i] > lo10)
-        bear_sw5 = float(h[i] > hi5 and cl[i] < hi5)
-        bear_sw10 = float(h[i] > hi10 and cl[i] < hi10)
-        stretch20 = (cl[i] - sma20) / atr
 
-        w_mom = (cl[i] - cl[i-20]) / atr
-        w_trend_soft = (sma20 - sma50) / atr
-        w_eq_dist = (cl[i] - eq60) / atr
-        w_pos60 = (cl[i] - lo60) / max(hi60 - lo60, 0.05)
+        avg_v20 = float(v[i - 20:i].mean()) + 1.0
+        avg_v3 = float(v[i - 3:i].mean()) + 1.0
+        rvol = float(v[i] + 1.0) / avg_v20
+        log_rvol = math.log(max(rvol, 0.05))
+        vol_climax = math.log(max((v[i] + 1.0) / avg_v3, 0.05))
+        rng_atr = rng / atr
+        effort_vs_spread = log_rvol - math.log(max(rng_atr, 0.25))
 
-        bull_gate = (clv >= 0.55) and (bull_sw5 > 0 or bull_sw10 > 0 or stretch20 <= -0.6 or cl[i] <= eq20)
-        bear_gate = (clv <= 0.45) and (bear_sw5 > 0 or bear_sw10 > 0 or stretch20 >= 0.6 or cl[i] >= eq20)
+        lo5, hi5 = float(l[i - 5:i].min()), float(h[i - 5:i].max())
+        lo10, hi10 = float(l[i - 10:i].min()), float(h[i - 10:i].max())
+        lo20, hi20 = float(l[i - 20:i].min()), float(h[i - 20:i].max())
+        eq20 = 0.5 * (hi20 + lo20)
+        pos20 = (cl[i] - lo20) / max(hi20 - lo20, 0.05)
+
+        sw5_b = float(l[i] < lo5 and cl[i] > lo5)
+        sw10_b = float(l[i] < lo10 and cl[i] > lo10)
+        sw20_b = float(l[i] < lo20 and cl[i] > lo20)
+        sw5_s = float(h[i] > hi5 and cl[i] < hi5)
+        sw10_s = float(h[i] > hi10 and cl[i] < hi10)
+        sw20_s = float(h[i] > hi20 and cl[i] < hi20)
+
+        ret3 = (cl[i] - cl[i - 3]) / atr
+        ret5 = (cl[i] - cl[i - 5]) / atr
+        path5 = float(np.sum(np.abs(np.diff(cl[i - 5:i + 1])))) or 0.05
+        path10 = float(np.sum(np.abs(np.diff(cl[i - 10:i + 1])))) or 0.05
+        er5 = abs(cl[i] - cl[i - 5]) / path5
+        er10 = abs(cl[i] - cl[i - 10]) / path10
+        comp = atr5 / atr20
+        rngs5 = h[i - 4:i + 1] - l[i - 4:i + 1]
+        nr5 = float(rng <= float(rngs5.min()) * 1.03)
+
+        w_eq_dist = (cl[i] - w_eq50) / atr
+        w_in_disc = (cl[i] <= w_eq50)
+        w_in_prem = (cl[i] >= w_eq50)
+
+        dstr = datetime.fromtimestamp(int(ts[i]), IST).strftime("%Y-%m-%d")
+        st_r1 = (cl[i] / max(cl[i - 1], 1e-6) - 1.0) * 100.0
+        st_r5 = (cl[i] / max(cl[i - 5], 1e-6) - 1.0) * 100.0
+        rs_nf1 = (st_r1 - nf_ret1.get(dstr, 0.0)) / atr_pct
+        rs_nf5 = (st_r5 - nf_ret5.get(dstr, 0.0)) / atr_pct
+        rs_sec1 = (st_r1 - sec_med.get((sec, dstr), st_r1)) / atr_pct if sec else 0.0
+        sb1 = sec_breadth.get((sec, dstr), 0.5) if sec else 0.5
+
+        bull_sw = (sw5_b > 0 or sw10_b > 0 or sw20_b > 0)
+        bear_sw = (sw5_s > 0 or sw10_s > 0 or sw20_s > 0)
+        bull_gate = (clv >= 0.56) and (
+            bull_sw
+            or (lw_ratio >= 0.40 and pos20 <= 0.55)
+            or (w_in_disc and pos20 <= 0.35 and body_ratio > 0)
+            or (ret5 <= -1.2 and clv >= 0.65)
+        )
+        bear_gate = (clv <= 0.44) and (
+            bear_sw
+            or (uw_ratio >= 0.40 and pos20 >= 0.45)
+            or (w_in_prem and pos20 >= 0.65 and body_ratio < 0)
+            or (ret5 >= 1.2 and clv <= 0.35)
+        )
 
         f = [
-            stretch20, (cl[i] - sma50) / atr, (cl[i] - eq20) / atr,
-            (cl[i] - cl[i-3]) / atr, (cl[i] - cl[i-5]) / atr, clv,
-            math.log(max(rvol, 0.05)), clv * math.log(max(rvol, 0.05)),
-            lw_ratio, uw_ratio, rng / atr, bull_sw5, bull_sw10, bear_sw5, bear_sw10,
-            float(cl[i] > o[i]), w_mom, w_trend_soft, w_eq_dist, w_pos60
+            float(w_tr), w_pb, w_eq_dist, w_pb_depth,
+            sw5_b, sw10_b, sw20_b, sw5_s, sw10_s, sw20_s,
+            lw_ratio, uw_ratio, body_ratio, clv, prev_clv,
+            log_rvol, clv * log_rvol, (1.0 - clv) * log_rvol, effort_vs_spread, vol_climax,
+            er5, er10, comp, nr5, pos20, (cl[i] - eq20) / atr,
+            ret3, ret5, rng_atr, rs_nf1, rs_nf5, rs_sec1, sb1
         ]
-        yb = ys = None
+
+        yb = ys = yb_fast = ys_fast = None
         bdays = sdays = None
         if with_labels:
-            b_tgt, b_sl = cl[i] + 1.6 * atr, cl[i] - 0.8 * atr
-            s_tgt, s_sl = cl[i] - 1.6 * atr, cl[i] + 0.8 * atr
-            max_k = min(20, len(cl) - 1 - i)
-            for k in range(1, max_k + 1):
-                if l[i+k] <= b_sl:
-                    yb, bdays = 0, k; break
-                if h[i+k] >= b_tgt:
-                    yb, bdays = 1, k; break
-            for k in range(1, max_k + 1):
-                if h[i+k] >= s_sl:
-                    ys, sdays = 0, k; break
-                if l[i+k] <= s_tgt:
-                    ys, sdays = 1, k; break
+            max_k = min(5, len(cl) - 1 - i)
+            if max_k >= 5:
+                b_tgt, b_sl = cl[i] + 1.8 * atr, cl[i] - 0.8 * atr
+                yb, bdays = 0, 5
+                for k in range(1, 6):
+                    if l[i + k] <= b_sl:
+                        yb, bdays = 0, k; break
+                    if h[i + k] >= b_tgt:
+                        yb, bdays = 1, k; break
+
+                s_tgt, s_sl = cl[i] - 1.8 * atr, cl[i] + 0.8 * atr
+                ys, sdays = 0, 5
+                for k in range(1, 6):
+                    if h[i + k] >= s_sl:
+                        ys, sdays = 0, k; break
+                    if l[i + k] <= s_tgt:
+                        ys, sdays = 1, k; break
+
+                b_fast_tgt = cl[i] + 1.2 * atr
+                yb_fast = 0
+                for k in range(1, 4):
+                    if l[i + k] <= b_sl:
+                        yb_fast = 0; break
+                    if h[i + k] >= b_fast_tgt:
+                        yb_fast = 1; break
+
+                s_fast_tgt = cl[i] - 1.2 * atr
+                ys_fast = 0
+                for k in range(1, 4):
+                    if h[i + k] >= s_sl:
+                        ys_fast = 0; break
+                    if l[i + k] <= s_fast_tgt:
+                        ys_fast = 1; break
+
         meta = {
             "atr": round(atr, 2), "clv": round(clv * 100), "rvol": round(rvol, 2),
-            "stretch": round(stretch20, 2),
-            "bull_sw": bool(bull_sw5 or bull_sw10), "bear_sw": bool(bear_sw5 or bear_sw10),
-            "in_disc": cl[i] <= eq20, "in_prem": cl[i] >= eq20,
+            "lw": round(lw_ratio * 100), "uw": round(uw_ratio * 100),
+            "er5": round(er5, 2), "comp": round(comp, 2), "nr5": bool(nr5),
+            "effort": round(effort_vs_spread, 2),
+            "rs_nf1": round(st_r1 - nf_ret1.get(dstr, 0.0), 2),
+            "rs_sec1": round(st_r1 - sec_med.get((sec, dstr), st_r1), 2) if sec else 0.0,
+            "bull_sw": bull_sw, "bear_sw": bear_sw,
+            "bull_sw20": bool(sw20_b > 0 or sw10_b > 0), "bear_sw20": bool(sw20_s > 0 or sw10_s > 0),
+            "abs_bull": bool(clv >= 0.62 and (rvol >= 1.15 or effort_vs_spread >= 0.25)),
+            "abs_bear": bool(clv <= 0.38 and (rvol >= 1.15 or effort_vs_spread >= 0.25)),
             "bull_gate": bull_gate, "bear_gate": bear_gate,
             "bdays": bdays, "sdays": sdays,
-            "close": round(float(cl[i]), 2), "high": round(float(h[i]), 2), "low": round(float(l[i]), 2)
+            "close": round(float(cl[i]), 2), "high": round(float(h[i]), 2), "low": round(float(l[i]), 2),
+            "w_tr": w_tr, "w_pb": bool(w_pb > 0.5), "w_in_disc": w_in_disc, "w_in_prem": w_in_prem,
+            "w_pb_depth": round(w_pb_depth * 100)
         }
-        out.append((int(ts[i]), f, yb, ys, meta))
+        out.append((int(ts[i]), f, yb, ys, yb_fast, ys_fast, meta))
     return out
+
+def _fit_calibrated_ensemble(by_day_rows, all_days, side_name):
+    """Chronological Purged 3-Way Split (Train -> 7D Purge -> Platt Calibration -> 7D Purge -> 40D Holdout)."""
+    if HistGradientBoostingClassifier is None or len(all_days) < 85:
+        return None, None, "Calibrating (need ≥85 days)", False
+
+    purge = 7
+    test_days = all_days[-40:]
+    cal_days = all_days[-(40 + purge + 25):-(40 + purge)]
+    train_days = all_days[:-(40 + purge + 25 + purge)]
+    if len(train_days) < 35:
+        train_days = all_days[:-(40 + purge)]
+        cal_days = []
+
+    def stack_xy(dlist):
+        rows = [r for d in dlist for r in (by_day_rows.get(d) or [])]
+        if not rows:
+            return None, None, None
+        X = np.array([r[0] for r in rows], float)
+        y1 = np.array([r[1] for r in rows], int)
+        y2 = np.array([r[2] for r in rows], int)
+        return X, y1, y2
+
+    X_tr, y_tr, yf_tr = stack_xy(train_days)
+    if X_tr is None or len(X_tr) < 120 or len(set(y_tr)) < 2:
+        return None, None, f"Insufficient {side_name} events ({0 if X_tr is None else len(X_tr)})", False
+
+    def build_raw_ens(X, y):
+        gb = HistGradientBoostingClassifier(
+            max_iter=75, max_depth=3, learning_rate=0.04,
+            min_samples_leaf=30, l2_regularization=2.5, random_state=42
+        ).fit(X, y)
+        fns = [lambda M, m=gb: m.predict_proba(M)[:, 1]]
+        if ExtraTreesClassifier is not None:
+            et = ExtraTreesClassifier(
+                n_estimators=70, max_depth=6, min_samples_leaf=20, random_state=42, n_jobs=1
+            ).fit(X, y)
+            fns.append(lambda M, m=et: m.predict_proba(M)[:, 1])
+        if LogisticRegression is not None and StandardScaler is not None:
+            sc = StandardScaler().fit(X)
+            lr = LogisticRegression(C=0.25, max_iter=400).fit(sc.transform(X), y)
+            fns.append(lambda M, m=lr, s=sc: m.predict_proba(s.transform(M))[:, 1])
+        return lambda M, fs=fns: np.mean([f(M) for f in fs], axis=0)
+
+    raw_main = build_raw_ens(X_tr, y_tr)
+    raw_fast = build_raw_ens(X_tr, yf_tr) if len(set(yf_tr)) >= 2 else (lambda M: np.full(len(M), 0.35))
+
+    def make_calibrator(raw_fn, dlist, y_idx):
+        if not dlist or LogisticRegression is None:
+            return raw_fn
+        rows = [r for d in dlist for r in (by_day_rows.get(d) or [])]
+        if len(rows) < 40:
+            return raw_fn
+        Xc = np.array([r[0] for r in rows], float)
+        yc = np.array([r[y_idx] for r in rows], int)
+        if len(set(yc)) < 2:
+            return raw_fn
+        pc = np.clip(raw_fn(Xc), 1e-4, 1.0 - 1e-4)
+        logit = np.log(pc / (1.0 - pc)).reshape(-1, 1)
+        platt = LogisticRegression(C=1.0, max_iter=200).fit(logit, yc)
+        def cal_fn(M, rf=raw_fn, pl=platt):
+            p = np.clip(rf(M), 1e-4, 1.0 - 1e-4)
+            lg = np.log(p / (1.0 - p)).reshape(-1, 1)
+            return pl.predict_proba(lg)[:, 1]
+        return cal_fn
+
+    cal_main = make_calibrator(raw_main, cal_days, 1)
+    cal_fast = make_calibrator(raw_fast, cal_days, 2)
+
+    hits, ds = [], []
+    for d in test_days:
+        rows_d = by_day_rows.get(d)
+        if not rows_d:
+            continue
+        Xt = np.array([r[0] for r in rows_d], float)
+        yt = np.array([r[1] for r in rows_d], int)
+        dt = [r[3] for r in rows_d]
+        p = cal_main(Xt)
+        for j in np.argsort(p)[-2:]:
+            if p[j] >= 0.34:
+                hits.append(yt[j]); ds.append(dt[j])
+    if len(hits) < 10:
+        hits, ds = [], []
+        for d in test_days:
+            rows_d = by_day_rows.get(d)
+            if not rows_d:
+                continue
+            Xt = np.array([r[0] for r in rows_d], float)
+            yt = np.array([r[1] for r in rows_d], int)
+            dt = [r[3] for r in rows_d]
+            p = cal_main(Xt)
+            for j in np.argsort(p)[-2:]:
+                hits.append(yt[j]); ds.append(dt[j])
+
+    if hits:
+        hr = float(np.mean(hits))
+        ev = hr * 2.25 - (1.0 - hr) * 1.0
+        wins_r = sum(hits) * 2.25
+        loss_r = max(len(hits) - sum(hits), 1) * 1.0
+        pf = wins_r / loss_r
+        avg_d = float(np.mean(ds))
+        active_edge = (ev >= 0.15)
+        badge = "✅ ACTIVE EDGE" if active_edge else "⚠️ WEAK EDGE"
+        hr_txt = (
+            f"40D Purged 1–5D Backtest (1:2.25): {100*hr:.0f}% Hit ({len(hits)} setups) • "
+            f"EV: {ev:+.2f}R • PF: {pf:.2f} • Avg {avg_d:.1f}D • {badge}"
+        )
+    else:
+        active_edge = False
+        hr_txt = "40D Purged 1–5D Backtest: calibrating"
+
+    all_tr_days = all_days[:-25 - purge] if len(all_days) > 70 else all_days
+    final_cal_days = all_days[-25:] if len(all_days) > 70 else []
+    Xf, yf1, yf2 = stack_xy(all_tr_days)
+    if Xf is not None and len(set(yf1)) >= 2:
+        fin_raw_main = build_raw_ens(Xf, yf1)
+        fin_raw_fast = build_raw_ens(Xf, yf2) if len(set(yf2)) >= 2 else (lambda M: np.full(len(M), 0.35))
+        fin_main = make_calibrator(fin_raw_main, final_cal_days, 1)
+        fin_fast = make_calibrator(fin_raw_fast, final_cal_days, 2)
+    else:
+        fin_main, fin_fast = cal_main, cal_fast
+    return fin_main, fin_fast, hr_txt, active_edge
+
+def enrich_oi_buildup(sym, side_lbl, ltp, chg_pct):
+    """3-Layer OI Buildup Confirmation Engine (quota-safe with 10-min cache):
+      1. Live Futures OI Buildup (4-Quadrant: Long Buildup / Short Covering / Short Buildup / Long Unwinding)
+      2. 5-Day Multi-Session Futures OI Trend (institutional accumulation/unwinding)
+      3. Live Stock Option-Chain OI Buildup (ATM ±5 strikes PE vs CE OI change + nearest Call/Put Wall)
+    """
+    ckey = (today(), sym, side_lbl)
+    cached = OI_DETAIL_CACHE.get(ckey)
+    if cached and (time.time() - cached["ts"] < 600):
+        return dict(cached["data"])
+
+    res = {
+        "oi": None, "oi_quad": "–", "oi_5d": None,
+        "opt_bias": "–", "opt_net_l": None, "cw": None, "pw": None,
+        "oi_badge": "⚖️ OI MIXED", "oi_cls": "t-mid", "oi_score": 0.0
+    }
+    futs = fno()
+    fut_sym = futs.get(sym)
+    fut_support = 0
+    opt_support = 0
+
+    if fut_sym and API_USAGE.get("count", 0) < 4400:
+        try:
+            d = next(iter(api("/data/depth", symbol=fut_sym, ohlcv_flag=1)["d"].values()))
+            oi_v, pdoi = float(d.get("oi") or 0), float(d.get("pdoi") or 0)
+            if pdoi > 0:
+                oi_pct = round((oi_v / pdoi - 1.0) * 100.0, 2)
+                if abs(oi_pct) <= 25.0:
+                    res["oi"] = oi_pct
+                    px_up = (chg_pct >= 0)
+                    if px_up and oi_pct >= 0.5:
+                        res["oi_quad"] = "LONG BUILDUP"
+                        fut_support = 1 if side_lbl == "BULL" else -1
+                    elif px_up and oi_pct <= -0.5:
+                        res["oi_quad"] = "SHORT COVERING"
+                        fut_support = 2 if side_lbl == "BULL" else -1
+                    elif (not px_up) and oi_pct >= 0.5:
+                        res["oi_quad"] = "SHORT BUILDUP"
+                        fut_support = 1 if side_lbl == "BEAR" else -1
+                    elif (not px_up) and oi_pct <= -0.5:
+                        res["oi_quad"] = "LONG UNWINDING"
+                        fut_support = 2 if side_lbl == "BEAR" else -1
+                    else:
+                        res["oi_quad"] = "FLAT OI"
+        except Exception:
+            pass
+
+    if fut_sym and API_USAGE.get("count", 0) < 4400:
+        f5c = FUT_5D_CACHE.get((today(), sym))
+        if f5c and (time.time() - f5c["ts"] < 1200):
+            res["oi_5d"] = f5c["val"]
+        else:
+            try:
+                fc = candles(fut_sym, 12, oi=True, res="D")
+                ois = [float(b[6]) for b in fc if len(b) > 6 and float(b[6] or 0) > 0]
+                if len(ois) >= 4:
+                    oi_5d = round((ois[-1] / ois[-4] - 1.0) * 100.0, 1)
+                    if abs(oi_5d) <= 40.0:
+                        res["oi_5d"] = oi_5d
+                        FUT_5D_CACHE[(today(), sym)] = {"ts": time.time(), "val": oi_5d}
+            except Exception:
+                pass
+
+    if API_USAGE.get("count", 0) < 4400:
+        try:
+            chain = api(
+                "/data/options-chain-v3", symbol=f"NSE:{sym}-EQ", strikecount=5, timestamp=""
+            ).get("data", {}).get("optionsChain", [])
+            ce_ch = pe_ch = 0.0
+            best_ce = (0.0, None)
+            best_pe = (0.0, None)
+            for o in chain:
+                ot = o.get("option_type")
+                oich = float(o.get("oich") or 0)
+                oi_tot = float(o.get("oi") or 0)
+                st = o.get("strike_price")
+                if ot == "CE":
+                    ce_ch += oich
+                    if oi_tot > best_ce[0]:
+                        best_ce = (oi_tot, st)
+                elif ot == "PE":
+                    pe_ch += oich
+                    if oi_tot > best_pe[0]:
+                        best_pe = (oi_tot, st)
+            if best_ce[1] is not None:
+                res["cw"] = int(best_ce[1]) if float(best_ce[1]).is_integer() else best_ce[1]
+            if best_pe[1] is not None:
+                res["pw"] = int(best_pe[1]) if float(best_pe[1]).is_integer() else best_pe[1]
+            denom = max(abs(ce_ch) + abs(pe_ch), 1.0)
+            net_diff = pe_ch - ce_ch
+            res["opt_net_l"] = round(net_diff / 100000.0, 2)
+            dir_sign = 1 if side_lbl == "BULL" else -1
+            bias_ratio = dir_sign * net_diff / denom
+            if side_lbl == "BULL":
+                if pe_ch > 0 and ce_ch < 0:
+                    res["opt_bias"] = "Put Write + Call Cover"
+                    opt_support = 2
+                elif bias_ratio > 0.15:
+                    res["opt_bias"] = "Put Writers Support"
+                    opt_support = 1
+                elif bias_ratio < -0.20:
+                    res["opt_bias"] = "Call Writers Heavy"
+                    opt_support = -1
+                else:
+                    res["opt_bias"] = "Balanced Chain"
+            else:
+                if ce_ch > 0 and pe_ch < 0:
+                    res["opt_bias"] = "Call Write + Put Unwind"
+                    opt_support = 2
+                elif bias_ratio > 0.15:
+                    res["opt_bias"] = "Call Writers Resistance"
+                    opt_support = 1
+                elif bias_ratio < -0.20:
+                    res["opt_bias"] = "Put Writers Heavy"
+                    opt_support = -1
+                else:
+                    res["opt_bias"] = "Balanced Chain"
+        except Exception:
+            pass
+
+    total_sup = fut_support + opt_support
+    if total_sup >= 3:
+        res.update(oi_badge="🔥 A+ OI FUEL", oi_cls="t-aplus", oi_score=0.07)
+    elif total_sup >= 1:
+        res.update(oi_badge="✅ OI CONFIRMS", oi_cls="t-up" if side_lbl == "BULL" else "t-fall", oi_score=0.04)
+    elif total_sup <= -1:
+        res.update(oi_badge="⚠️ OI AGAINST", oi_cls="t-warn", oi_score=-0.05)
+    else:
+        res.update(oi_badge="⚖️ OI MIXED", oi_cls="t-mid", oi_score=0.0)
+
+    OI_DETAIL_CACHE[ckey] = {"ts": time.time(), "data": res}
+    return res
 
 def train_reversal_model():
     if HistGradientBoostingClassifier is None:
         raise Exception("scikit-learn not installed yet")
     syms = sorted(fno())
-    by_day_bull, by_day_bear = defaultdict(list), defaultdict(list)
+    daily_by_sym = {}
     for n, s in enumerate(syms):
-        REV["msg"] = f"Meta-ML Loading 1D history: {n+1}/{len(syms)} ({s})"
+        if n % 25 == 0:
+            REV["msg"] = f"APEX M+W+D: Loading 1Y Daily History {n+1}/{len(syms)} ({s})"
         try:
             c = get_daily_cached(s)
-            if len(c) >= 70:
-                for ts, f, yb, ys, m in rev_features_from_bars(c, with_labels=True):
-                    if m["bull_gate"] and yb is not None:
-                        by_day_bull[ts].append((f, yb, m["bdays"]))
-                    if m["bear_gate"] and ys is not None:
-                        by_day_bear[ts].append((f, ys, m["sdays"]))
+            if len(c) >= 65:
+                daily_by_sym[s] = c
         except Exception:
             pass
 
+    nifty_bars = get_nifty_daily_cached()
+    cs_maps = compute_cross_sectional_maps(daily_by_sym, nifty_bars)
+
+    by_day_bull, by_day_bear = defaultdict(list), defaultdict(list)
+    for n, (s, c) in enumerate(daily_by_sym.items()):
+        if n % 40 == 0:
+            REV["msg"] = f"Extracting Causal W+D SMC/Absorption/Alpha Features ({n+1}/{len(daily_by_sym)})..."
+        for ts, f, yb, ys, ybf, ysf, m in apex_features_from_bars(s, c, cs_maps, with_labels=True):
+            if m["bull_gate"] and yb is not None and ybf is not None:
+                by_day_bull[ts].append((f, yb, ybf, m["bdays"]))
+            if m["bear_gate"] and ys is not None and ysf is not None:
+                by_day_bear[ts].append((f, ys, ysf, m["sdays"]))
+
     all_days = sorted(set(by_day_bull.keys()) | set(by_day_bear.keys()))
-    if len(all_days) < 60:
-        raise Exception("Not enough historical days to train Meta-ML")
-    purge = 8 if len(all_days) > 65 else 2
-    train_days, test_days = all_days[:-(40 + purge)], all_days[-40:]
+    if len(all_days) < 85:
+        raise Exception(f"Not enough historical days ({len(all_days)}) for Purged M+W+D Training")
 
-    Xb_tr = np.array([r[0] for d in train_days for r in by_day_bull[d]], float)
-    yb_tr = np.array([r[1] for d in train_days for r in by_day_bull[d]], int)
-    Xs_tr = np.array([r[0] for d in train_days for r in by_day_bear[d]], float)
-    ys_tr = np.array([r[1] for d in train_days for r in by_day_bear[d]], int)
+    REV["msg"] = "Training Dual-Head Calibrated 3-Model Ensemble (1–5D 1:2.25 + 1–3D Fast Ignition)..."
+    b_fn, bf_fn, b_hr, b_edge = _fit_calibrated_ensemble(by_day_bull, all_days, "BULL")
+    s_fn, sf_fn, s_hr, s_edge = _fit_calibrated_ensemble(by_day_bear, all_days, "BEAR")
 
-    REV["msg"] = "Training Option Reversal Meta-ML (Pure 1:2 Target-vs-SL)..."
-    bull_clf = HistGradientBoostingClassifier(max_iter=70, max_depth=4, learning_rate=0.05, min_samples_leaf=25, l2_regularization=1.0, random_state=42)
-    bear_clf = HistGradientBoostingClassifier(max_iter=70, max_depth=4, learning_rate=0.05, min_samples_leaf=25, l2_regularization=1.0, random_state=42)
-    bull_clf.fit(Xb_tr, yb_tr)
-    bear_clf.fit(Xs_tr, ys_tr)
-
-    b_hits, b_ds, s_hits, s_ds = [], [], [], []
-    for d in test_days:
-        if by_day_bull[d]:
-            Xt = np.array([r[0] for r in by_day_bull[d]], float)
-            yt = np.array([r[1] for r in by_day_bull[d]], int)
-            dt = [r[2] for r in by_day_bull[d]]
-            pb = bull_clf.predict_proba(Xt)[:, 1]
-            for j in np.argsort(pb)[-2:]:
-                if pb[j] >= 0.36:
-                    b_hits.append(yt[j]); b_ds.append(dt[j])
-        if by_day_bear[d]:
-            Xt = np.array([r[0] for r in by_day_bear[d]], float)
-            yt = np.array([r[1] for r in by_day_bear[d]], int)
-            dt = [r[2] for r in by_day_bear[d]]
-            ps = bear_clf.predict_proba(Xt)[:, 1]
-            for j in np.argsort(ps)[-2:]:
-                if ps[j] >= 0.36:
-                    s_hits.append(yt[j]); s_ds.append(dt[j])
-
-    REV_MODEL["date"] = today()
-    REV_MODEL["bull_clf"] = bull_clf
-    REV_MODEL["bear_clf"] = bear_clf
-    if b_hits:
-        bhr = float(np.mean(b_hits)); bev = bhr * 2.0 - (1.0 - bhr)
-        REV_MODEL["bull_hr"] = f"40D Pure 1:2 Backtest: {100*bhr:.0f}% Hit ({len(b_hits)} resolved) • EV: {bev:+.2f}R • Avg {np.mean(b_ds):.1f}D"
-    else:
-        REV_MODEL["bull_hr"] = "40D Pure 1:2 Backtest: calibrating"
-    if s_hits:
-        shr = float(np.mean(s_hits)); sev = shr * 2.0 - (1.0 - shr)
-        REV_MODEL["bear_hr"] = f"40D Pure 1:2 Backtest: {100*shr:.0f}% Hit ({len(s_hits)} resolved) • EV: {sev:+.2f}R • Avg {np.mean(s_ds):.1f}D"
-    else:
-        REV_MODEL["bear_hr"] = "40D Pure 1:2 Backtest: calibrating"
+    REV_MODEL.update(
+        date=today(), bull_fn=b_fn, bear_fn=s_fn,
+        bull_fast_fn=bf_fn, bear_fast_fn=sf_fn,
+        bull_hr=b_hr, bear_hr=s_hr, bull_edge=b_edge, bear_edge=s_edge
+    )
 
 def rev_scan_job(force_retrain=False, lock_eod=False):
     try:
-        if force_retrain or REV_MODEL["date"] != today() or REV_MODEL["bull_clf"] is None:
+        if force_retrain or REV_MODEL["date"] != today() or REV_MODEL["bull_fn"] is None:
             train_reversal_model()
 
         t = now()
@@ -1386,14 +1954,13 @@ def rev_scan_job(force_retrain=False, lock_eod=False):
         mode_lbl = "LIVE" if is_live else "LOCKED"
 
         syms = sorted(fno())
-        bull_cands, bear_cands = [], []
-        Xb_list, mb_list, Xs_list, ms_list = [], [], [], []
+        daily_by_sym = {}
         for s in syms:
             c = DAILY_CACHE.get((today(), s))
             if not c or len(c) < 65:
                 continue
             bars = list(c)
-            if is_live and s in LIVE_OHLC:
+            if is_live and s in LIVE_OHLC and LIVE_OHLC[s][3] > 0:
                 op, hi, lo, lp, vol, _ = LIVE_OHLC[s]
                 last_dt = datetime.fromtimestamp(bars[-1][0], IST).strftime("%Y-%m-%d")
                 live_bar = [int(time.time()), op, hi, lo, lp, vol]
@@ -1401,88 +1968,137 @@ def rev_scan_job(force_retrain=False, lock_eod=False):
                     bars[-1] = live_bar
                 else:
                     bars.append(live_bar)
-            feat_rows = rev_features_from_bars(bars, with_labels=False)
+            daily_by_sym[s] = bars
+
+        nifty_bars = get_nifty_daily_cached()
+        cs_maps = compute_cross_sectional_maps(daily_by_sym, nifty_bars)
+
+        bull_cands, bear_cands = [], []
+        Xb_list, mb_list, Xs_list, ms_list = [], [], [], []
+        for s, bars in daily_by_sym.items():
+            feat_rows = apex_features_from_bars(s, bars, cs_maps, with_labels=False)
             if not feat_rows:
                 continue
-            ts_sig, f, _, _, meta = feat_rows[-1]
+            ts_sig, f, _, _, _, _, meta = feat_rows[-1]
             meta["sig_date"] = datetime.fromtimestamp(ts_sig, IST).strftime("%d %b")
+            chg_pct = float(LIVE_OHLC[s][5]) if s in LIVE_OHLC else round((float(bars[-1][4]) / max(float(bars[-2][4]), 1e-6) - 1.0) * 100.0, 2)
+            meta["chg"] = round(chg_pct, 2)
 
             w_info = WEEKLY_MAP.get(s) or analyze_weekly(s, bars)
-            w_tag = f"W-{w_info['trend'][:4]} {w_info['wave']}" if w_info else "W-N/A"
-            w_dir = (1 if w_info["trend"] == "BULLISH" else -1) * (1 if w_info["wave"] == "RUN" else -1) if w_info else 0
-            meta["w_tag"] = w_tag
-            meta["w_dir"] = w_dir
+            m_info = get_monthly_info(s, bars)
+            meta["w_tag"] = f"W-{w_info['trend'][:4]} {w_info['wave']} ({w_info['zone'][:4]})" if w_info else "W-N/A"
+            meta["m_tag"] = f"M-{m_info['trend'][:4]} {m_info['zone'][:4]} ({m_info.get('src','1Y')})" if m_info else "M-N/A"
+
+            meta["mw_bull"] = bool(
+                w_info and w_info["trend"] == "BULLISH" and w_info["zone"] == "DISCOUNT"
+                and (not m_info or m_info["trend"] == "BULLISH" or m_info["zone"] == "DISCOUNT")
+            )
+            meta["mw_bear"] = bool(
+                w_info and w_info["trend"] == "BEARISH" and w_info["zone"] == "PREMIUM"
+                and (not m_info or m_info["trend"] == "BEARISH" or m_info["zone"] == "PREMIUM")
+            )
+            meta["w_bull_ok"] = bool(w_info and w_info["trend"] == "BULLISH")
+            meta["w_bear_ok"] = bool(w_info and w_info["trend"] == "BEARISH")
 
             if meta["bull_gate"]:
                 Xb_list.append(f); mb_list.append((s, meta))
             if meta["bear_gate"]:
                 Xs_list.append(f); ms_list.append((s, meta))
 
-        if Xb_list:
-            pb = REV_MODEL["bull_clf"].predict_proba(np.array(Xb_list, float))[:, 1]
+        if Xb_list and REV_MODEL["bull_fn"] is not None:
+            Xb = np.array(Xb_list, float)
+            pb = REV_MODEL["bull_fn"](Xb)
+            pbf = REV_MODEL["bull_fast_fn"](Xb) if REV_MODEL["bull_fast_fn"] else np.full(len(Xb), 0.35)
             for i, (s, m) in enumerate(mb_list):
-                pr = float(pb[i])
-                if pr >= 0.34:
+                pr, pr_f = float(pb[i]), float(pbf[i])
+                if pr >= 0.30:
                     tags = []
-                    if m["bull_sw"]: tags.append("Liq Sweep")
-                    if m["clv"] >= 65 and m["rvol"] >= 1.1: tags.append("Absorption")
-                    if m["stretch"] <= -1.0: tags.append("Oversold")
-                    if m["w_dir"] == 1: tags.append("W-Aligned")
+                    if m["bull_sw20"]: tags.append("10/20D Sweep")
+                    elif m["bull_sw"]: tags.append("5D Sweep")
+                    if m["abs_bull"]: tags.append("Wyckoff Absorb")
+                    if m["lw"] >= 42: tags.append(f"LW {m['lw']}%")
+                    if m["nr5"] or m["comp"] <= 0.78: tags.append("Coil")
+                    if m["rs_sec1"] >= 0.5: tags.append(f"Sec α +{m['rs_sec1']:.1f}%")
+                    if m["mw_bull"]: tags.append("M+W Discount")
+                    sl_dist = max(0.8 * m["atr"], min(1.3 * m["atr"], (m["close"] - m["low"]) + 0.15 * m["atr"]))
                     bull_cands.append({
-                        "sym": s, "sector": SECTOR.get(s, "OTHER"), "prob": round(pr * 100, 1),
-                        "w_tag": m["w_tag"], "sig_date": m["sig_date"], "ltp": m["close"],
-                        "tgt": round(m["close"] + 1.6 * m["atr"], 2),
-                        "sl": round(m["close"] - 0.8 * m["atr"], 2),
-                        "rvol": m["rvol"], "clv": m["clv"], "tags": ", ".join(tags) or "Absorption",
-                        "oi": None, "oi_tag": "–", "rank": pr + (0.04 if m["w_dir"] == 1 else 0) + 0.02 * len(tags)
+                        "sym": s, "sector": SECTOR.get(s, "OTHER"),
+                        "prob": round(pr * 100, 1), "fast_prob": round(pr_f * 100, 1),
+                        "ev": round(pr * 2.25 - (1.0 - pr), 2),
+                        "m_tag": m["m_tag"], "w_tag": m["w_tag"], "mw_aligned": m["mw_bull"],
+                        "sig_date": m["sig_date"], "ltp": m["close"], "chg": m["chg"],
+                        "tgt": round(m["close"] + 1.8 * m["atr"], 2),
+                        "sl": round(m["close"] - sl_dist, 2),
+                        "rvol": m["rvol"], "clv": m["clv"], "er5": m["er5"],
+                        "tags": ", ".join(tags) or "Bottom Reclaim",
+                        "rank": pr + 0.25 * pr_f + (0.06 if m["mw_bull"] else (0.02 if m["w_bull_ok"] else 0.0)) + (0.02 if m["bull_sw20"] else 0.0)
                     })
 
-        if Xs_list:
-            ps = REV_MODEL["bear_clf"].predict_proba(np.array(Xs_list, float))[:, 1]
+        if Xs_list and REV_MODEL["bear_fn"] is not None:
+            Xs = np.array(Xs_list, float)
+            ps = REV_MODEL["bear_fn"](Xs)
+            psf = REV_MODEL["bear_fast_fn"](Xs) if REV_MODEL["bear_fast_fn"] else np.full(len(Xs), 0.35)
             for i, (s, m) in enumerate(ms_list):
-                pr = float(ps[i])
-                if pr >= 0.34:
+                pr, pr_f = float(ps[i]), float(psf[i])
+                if pr >= 0.30:
                     tags = []
-                    if m["bear_sw"]: tags.append("Liq Sweep")
-                    if m["clv"] <= 35 and m["rvol"] >= 1.1: tags.append("Distribution")
-                    if m["stretch"] >= 1.0: tags.append("Overbought")
-                    if m["w_dir"] == -1: tags.append("W-Aligned")
+                    if m["bear_sw20"]: tags.append("10/20D Sweep")
+                    elif m["bear_sw"]: tags.append("5D Sweep")
+                    if m["abs_bear"]: tags.append("Wyckoff Distrib")
+                    if m["uw"] >= 42: tags.append(f"UW {m['uw']}%")
+                    if m["nr5"] or m["comp"] <= 0.78: tags.append("Coil")
+                    if m["rs_sec1"] <= -0.5: tags.append(f"Sec α {m['rs_sec1']:.1f}%")
+                    if m["mw_bear"]: tags.append("M+W Premium")
+                    sl_dist = max(0.8 * m["atr"], min(1.3 * m["atr"], (m["high"] - m["close"]) + 0.15 * m["atr"]))
                     bear_cands.append({
-                        "sym": s, "sector": SECTOR.get(s, "OTHER"), "prob": round(pr * 100, 1),
-                        "w_tag": m["w_tag"], "sig_date": m["sig_date"], "ltp": m["close"],
-                        "tgt": round(m["close"] - 1.6 * m["atr"], 2),
-                        "sl": round(m["close"] + 0.8 * m["atr"], 2),
-                        "rvol": m["rvol"], "clv": m["clv"], "tags": ", ".join(tags) or "Distribution",
-                        "oi": None, "oi_tag": "–", "rank": pr + (0.04 if m["w_dir"] == -1 else 0) + 0.02 * len(tags)
+                        "sym": s, "sector": SECTOR.get(s, "OTHER"),
+                        "prob": round(pr * 100, 1), "fast_prob": round(pr_f * 100, 1),
+                        "ev": round(pr * 2.25 - (1.0 - pr), 2),
+                        "m_tag": m["m_tag"], "w_tag": m["w_tag"], "mw_aligned": m["mw_bear"],
+                        "sig_date": m["sig_date"], "ltp": m["close"], "chg": m["chg"],
+                        "tgt": round(m["close"] - 1.8 * m["atr"], 2),
+                        "sl": round(m["close"] + sl_dist, 2),
+                        "rvol": m["rvol"], "clv": m["clv"], "er5": m["er5"],
+                        "tags": ", ".join(tags) or "Top Rejection",
+                        "rank": pr + 0.25 * pr_f + (0.06 if m["mw_bear"] else (0.02 if m["w_bear_ok"] else 0.0)) + (0.02 if m["bear_sw20"] else 0.0)
                     })
 
-        bull_top = sorted(bull_cands, key=lambda x: x["rank"], reverse=True)[:4]
-        bear_top = sorted(bear_cands, key=lambda x: x["rank"], reverse=True)[:4]
+        bull_top = sorted(bull_cands, key=lambda x: x["rank"], reverse=True)[:6]
+        bear_top = sorted(bear_cands, key=lambda x: x["rank"], reverse=True)[:6]
 
+        REV["msg"] = "Checking 3-Layer OI Buildup (Futures 4-Quad + 5D OI + Stock Option Chain)..."
         for side_lbl, arr in (("BULL", bull_top), ("BEAR", bear_top)):
             for item in arr:
-                try:
-                    oi_val, _ = fut_oi(item["sym"])
-                    if abs(oi_val) <= 25.0:
-                        item["oi"] = round(oi_val, 2)
-                        if side_lbl == "BULL":
-                            item["oi_tag"] = "SHORT COVERING" if oi_val <= -0.5 else ("FRESH LONGS" if oi_val >= 0.5 else "NEUTRAL")
-                        else:
-                            item["oi_tag"] = "LONG UNWINDING" if oi_val <= -0.5 else ("FRESH SHORTS" if oi_val >= 0.5 else "NEUTRAL")
-                except Exception:
-                    pass
+                oi_info = enrich_oi_buildup(item["sym"], side_lbl, item["ltp"], item["chg"])
+                item.update(oi_info)
+                item["rank"] += oi_info["oi_score"]
+                oi_ok = oi_info["oi_score"] > 0
+                if item["mw_aligned"] and item["prob"] >= 40.0 and item["fast_prob"] >= 42.0 and oi_ok:
+                    item["tier"] = "A+ APEX"
+                elif item["prob"] >= 38.0 and (item["mw_aligned"] or oi_ok):
+                    item["tier"] = "STRONG"
+                else:
+                    item["tier"] = "WATCH"
+            arr.sort(key=lambda x: (x["tier"] == "A+ APEX", x["tier"] == "STRONG", x["rank"]), reverse=True)
 
+        c3y = sum(1 for v in MONTHLY_MAP.values() if v.get("src") == "3Y")
+        REV["monthly_status"] = (
+            f"3Y Monthly Map Active ({c3y} stocks)" if c3y >= 50
+            else "Using 1Y Monthly Structure (0 extra API • click 'Build 3Y Monthly Map' 1x/month for deep M-BOS)"
+        )
         REV["bull"] = bull_top
         REV["bear"] = bear_top
         REV["bull_hr"] = REV_MODEL["bull_hr"]
         REV["bear_hr"] = REV_MODEL["bear_hr"]
         REV["mode"] = mode_lbl
         REV["at"] = now().strftime("%H:%M:%S IST")
-        REV["msg"] = f"{'⚡ LIVE 1D Forming Candle (Blinking)' if is_live else '🔒 EOD 1D Close LOCKED'} • Pure 1:2 • Updated {REV['at']}"
+        golden = " • 🔥 GOLDEN 3:10–3:25 PM POSITIONAL WINDOW" if (is_live and "15:10" <= hm <= "15:28") else ""
+        REV["msg"] = f"{'⚡ LIVE 1D Forming Preview' if is_live else '🔒 EOD 1D Close LOCKED'}{golden} • M+W+D + 3-Layer OI • Updated {REV['at']}"
     except Exception as e:
-        REV["msg"] = f"Failed: {str(e)[:120]}"
+        REV["msg"] = f"APEX Scan Failed: {str(e)[:120]}"
     finally:
         REV["running"] = False
+        gc.collect()
 
 # ---------- 5. MARKET STRUCTURE (WEEKLY + AUTO 3H BOS/CHoCH + LIVE 15M BLINKING CMP) ----------
 def resample_weekly(daily):
@@ -1972,7 +2588,7 @@ def regime_squeeze_job():
             raise Exception("scikit-learn not installed")
 
         REGIME["msg"] = "Training 3-State GMM Regime ML on Nifty 50 (1Y)..."
-        nc = candles("NSE:NIFTY50-INDEX", 365)
+        nc = get_nifty_daily_cached()
         if len(nc) < 80:
             raise Exception("Insufficient Nifty history for GMM")
         na = np.array(nc, float)
@@ -2130,6 +2746,7 @@ def regime_squeeze_job():
         REGIME["msg"] = f"Regime ML Failed: {str(e)[:120]}"
     finally:
         REGIME["running"] = False
+        gc.collect()
 
 # ---------- 7. LIVE AUTOMATIC SHORT AI MARKET BRIEFING (ON OPTION DESK PAGE) ----------
 def build_pulse_context():
@@ -2172,8 +2789,8 @@ def build_pulse_context():
         "h3_structure_turns": h3_turns,
         "h1_bottom_snipers": [x["sym"] for x in (H1_SNIPER.get("bull") or [])[:2]],
         "h1_top_snipers": [x["sym"] for x in (H1_SNIPER.get("bear") or [])[:2]],
-        "reversals_bull": [x["sym"] for x in (REV.get("bull") or [])[:2]],
-        "reversals_bear": [x["sym"] for x in (REV.get("bear") or [])[:2]]
+        "apex_bottom_ce": [f"{x['sym']} ({x.get('tier','')}, {x.get('oi_quad','')})" for x in (REV.get("bull") or [])[:3]],
+        "apex_top_pe": [f"{x['sym']} ({x.get('tier','')}, {x.get('oi_quad','')})" for x in (REV.get("bear") or [])[:3]]
     }
 
 def build_quant_fallback_brief(ctx):
@@ -2271,8 +2888,8 @@ def preload_heavy_tabs(is_eod=False):
         return
     PRELOAD_DONE["running"] = True
     try:
+        prune_old_caches()
         if is_eod:
-            # Clear morning daily cache at 3:35 PM EOD so official closing candles load fresh
             td = today()
             for k in [k for k in list(DAILY_CACHE.keys()) if k[0] == td]:
                 DAILY_CACHE.pop(k, None)
@@ -2284,7 +2901,7 @@ def preload_heavy_tabs(is_eod=False):
             REGIME.update(running=True, msg=f"{lbl}: Running GMM Regime & Squeeze ML...")
             regime_squeeze_job()
         if not REV["running"]:
-            REV.update(running=True, msg=f"{lbl}: Scanning 1D Reversal Radar...")
+            REV.update(running=True, msg=f"{lbl}: Training APEX M+W+D Reversal + 3-Layer OI Engine...")
             rev_scan_job(force_retrain=False, lock_eod=is_eod)
         if not H1_SNIPER["running"]:
             H1_SNIPER.update(running=True, msg=f"{lbl}: Scanning D/1H Swing Sniper...")
@@ -2296,6 +2913,7 @@ def preload_heavy_tabs(is_eod=False):
         S["err"] = str(e)[:120]
     finally:
         PRELOAD_DONE["running"] = False
+        gc.collect()
 
 def refresh_3h_only():
     """Fast intraday 3H BOS/CHoCH refresh on top 30 Weekly-Zone stocks (~13s, skips 218 daily fetch)."""
@@ -2341,6 +2959,7 @@ def master_poller():
     while True:
         try:
             maybe_reset_trending_oi()
+            prune_old_caches()
             t = now()
             ts_now = time.time()
             hm = t.strftime("%H:%M")
@@ -2349,45 +2968,29 @@ def master_poller():
             under_cap = (ts_now >= API_USAGE.get("limit_hit_until", 0)) and (API_USAGE.get("count", 0) < 4300)
 
             if connected() and under_cap:
-                # 1. Option Desk: exact 3-min auto-record (NIFTY & BANKNIFTY)
                 if (live and ts_now - LAST_RUN["desk"] >= 175) or (today(), "NIFTY", "", 11) not in DESK_CACHE:
                     LAST_RUN["desk"] = ts_now
                     record_all_indices()
-
-                # 2. Sector Matrix: exact 6-min auto-scan (218 stocks)
                 if (live and ts_now - LAST_RUN["sector"] >= 355) or not S["rows"]:
                     LAST_RUN["sector"] = ts_now
                     scan_sectors()
-
-                # 3. Market Pulse (Auto AI Brief): exact 5-min refresh (0 FYERS API calls)
                 if not AI_PULSE["running"] and (not AI_PULSE["text"] or (live and ts_now - LAST_RUN["pulse"] >= 295)):
                     LAST_RUN["pulse"] = ts_now
                     AI_PULSE["running"] = True
                     threading.Thread(target=ai_pulse_job, args=(True,), daemon=True).start()
-
-                # 4. One-Time Daily Auto-Preload of ALL Heavy Tabs (Structure -> Regime -> Rev -> 1H Sniper)
-                # Runs in background thread so Option Desk/Pulse/Sectors stay instant!
                 if PRELOAD_DONE["date"] != today() and not PRELOAD_DONE["running"] and API_USAGE.get("count", 0) < 3800:
                     threading.Thread(target=preload_heavy_tabs, args=(False,), daemon=True).start()
-
-                # 5. Reversal Radar: auto-refresh every 15 min during live market (reuses DAILY_CACHE)
                 if live and REV_MODEL["date"] == today() and not REV["running"] and ts_now - LAST_RUN["rev"] >= 895:
                     LAST_RUN["rev"] = ts_now
                     REV["running"] = True
                     threading.Thread(target=rev_scan_job, args=(False, False), daemon=True).start()
-
-                # 6. 1H Sniper: auto-refresh every 60 min during live market (after each new 1H bar)
                 if live and PRELOAD_DONE["date"] == today() and not H1_SNIPER["running"] and ts_now - LAST_RUN["h1"] >= 3595:
                     LAST_RUN["h1"] = ts_now
                     H1_SNIPER["running"] = True
                     threading.Thread(target=h1_sniper_job, args=(False,), daemon=True).start()
-
-                # 7. Structure 3H Turn: auto-refresh every 3 hours during live market (no 218 daily re-fetch)
                 if live and PRELOAD_DONE["date"] == today() and not STRUCT["running"] and ts_now - LAST_RUN["h3"] >= 10795:
                     LAST_RUN["h3"] = ts_now
                     threading.Thread(target=refresh_3h_only, daemon=True).start()
-
-                # 8. 3:35 PM EOD Final Lock & Refresh (official closing candles)
                 if is_td and hm >= "15:35" and EOD_DONE["date"] != today() and not PRELOAD_DONE["running"] and API_USAGE.get("count", 0) < 3800:
                     EOD_DONE["date"] = today()
                     threading.Thread(target=preload_heavy_tabs, args=(True,), daemon=True).start()
@@ -2528,12 +3131,6 @@ def api_h1_sniper():
         threading.Thread(target=h1_sniper_job, args=(retrain,), daemon=True).start()
     return jsonify(H1_SNIPER)
 
-@app.route("/api/sectors")
-def api_sectors():
-    if request.args.get("now") == "1" and connected():
-        threading.Thread(target=scan_sectors, daemon=True).start()
-    return jsonify(ok=connected(), sectors=S["sectors"], nifty=S["nifty"], at=S["at"], err=S["err"], api_count=API_USAGE.get("count", 0))
-
 @app.route("/api/regime", methods=["GET", "POST"])
 def api_regime():
     if request.method == "POST" and connected() and not REGIME["running"]:
@@ -2541,13 +3138,37 @@ def api_regime():
         threading.Thread(target=regime_squeeze_job, daemon=True).start()
     return jsonify(REGIME)
 
+@app.route("/api/sectors")
+def api_sectors():
+    if request.args.get("now") == "1" and connected():
+        threading.Thread(target=scan_sectors, daemon=True).start()
+    return jsonify(ok=connected(), sectors=S["sectors"], nifty=S["nifty"], at=S["at"], err=S["err"], api_count=API_USAGE.get("count", 0))
+
 @app.route("/api/reversals", methods=["GET", "POST"])
 def api_reversals():
     if request.method == "POST" and connected() and not REV["running"]:
         retrain = request.args.get("retrain") == "1"
-        REV.update(running=True, msg="Starting Pure 1:2 Option Reversal Sniper...")
+        REV.update(running=True, msg="Starting APEX M+W+D Reversal + 3-Layer OI Buildup Scan...")
         threading.Thread(target=rev_scan_job, args=(retrain, False), daemon=True).start()
-    return jsonify(REV)
+    out = dict(REV)
+    out["has_monthly_file"] = os.path.exists(MONTHLY_MAP_FILE)
+    out["api_count"] = API_USAGE.get("count", 0)
+    return jsonify(out)
+
+@app.route("/api/reversals/build_monthly", methods=["POST"])
+def api_build_monthly():
+    if not is_admin():
+        return jsonify(error="Admin only"), 403
+    if connected() and not REV["monthly_running"]:
+        REV.update(monthly_running=True, msg="Starting 3Y Monthly Structure Map build (~650 API calls, 1x/month)...")
+        threading.Thread(target=build_monthly_map_3y_job, daemon=True).start()
+    return jsonify(ok=True)
+
+@app.route("/api/monthly_map")
+def api_download_monthly():
+    if not is_admin() or not os.path.exists(MONTHLY_MAP_FILE):
+        return "Not built yet", 404
+    return send_file(os.path.abspath(MONTHLY_MAP_FILE), as_attachment=True)
 
 @app.route("/api/structure", methods=["GET", "POST"])
 def api_structure():
@@ -2591,7 +3212,7 @@ HTML_PAGE = """<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>QuantFlow v9.5</title>
+<title>QuantFlow v9.6</title>
 <style>
   *{box-sizing:border-box;font-family:system-ui,-apple-system,sans-serif}
   body{margin:0;background:#f4f6f9;color:#111827}
@@ -2652,7 +3273,7 @@ HTML_PAGE = """<!DOCTYPE html>
 </head>
 <body>
 <header>
-  <div class="brand">Quant<span>Flow</span> v9.5</div>
+  <div class="brand">Quant<span>Flow</span> v9.6</div>
   <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
     <span id="apiUsageBadge" class="badge" style="background:#334155;color:#e2e8f0" title="Today's FYERS REST API calls (Standard limit: 5,000/day)">API: 0/5k</span>
     <span class="badge {{ 'ok' if connected else 'off' }}">{{ 'FYERS LIVE' if connected else 'NOT CONNECTED' }}</span>
@@ -2754,14 +3375,24 @@ HTML_PAGE = """<!DOCTYPE html>
     <div id="regimeOut"></div>
   </div>
 
-  <!-- TAB 4: OPTION REVERSAL SNIPER (PURE 1:2) -->
+  <!-- TAB 4: APEX M+W+D REVERSAL RADAR (1–5D OPTION SWING + 3-LAYER OI BUILDUP) -->
   <div id="view-rev" class="view">
     <div class="card">
-      <div class="controls" style="margin-bottom:4px">
-        <strong style="font-size:15px">🔄 Reversal Radar (Pure 1:2 Target-vs-SL Meta-ML • Hard Absorption)</strong>
-        <button class="btn" style="background:#0284c7;color:#fff;margin-left:auto" onclick="runRev(false)">&#9889; Scan 1D Reversals</button>
+      <div class="controls" style="margin-bottom:6px">
+        <strong style="font-size:15px">🔄 APEX Reversal Radar (M+W+D True Structure • Calibrated 3-Model ML • 3-Layer OI Buildup)</strong>
+        <button class="btn" style="background:#0284c7;color:#fff;margin-left:auto" onclick="runRev(false)">&#9889; Scan M+W+D + OI</button>
+        <button class="btn" style="background:#7c3aed;color:#fff" onclick="runRev(true)">&#129504; Retrain ML</button>
       </div>
-      <div id="revMsg" style="font-size:12px;color:#0284c7;font-weight:700">Live market-e forming 1D candle blink korbe; 3:35 PM close-e LOCK hoye jabe.</div>
+      <div id="revMsg" style="font-size:12px;color:#0284c7;font-weight:700;margin-bottom:6px">1–5D Option Swing Engine (Pure 1:2.25 Fast Barrier + 1–3D Impulse + Futures &amp; Option Chain OI Buildup). Golden entry: 3:10–3:25 PM IST.</div>
+      <div class="controls" style="margin-bottom:0">
+        <button class="btn rev-fbtn active" data-f="ALL" onclick="setRevFilter('ALL')">All Picks</button>
+        <button class="btn turn rev-fbtn" data-f="APEX" onclick="setRevFilter('APEX')">🔥 A+ APEX Only</button>
+        <button class="btn bull rev-fbtn" data-f="MW" onclick="setRevFilter('MW')">✅ M+W Aligned</button>
+        <button class="btn rev-fbtn" data-f="OI" onclick="setRevFilter('OI')">📊 OI Confirmed</button>
+        <button class="btn" style="margin-left:auto;background:#f1f5f9" onclick="buildMonthly3Y()" title="Fetches 3Y daily candles once per month (~650 API calls) for deep Monthly BOS/EQ">📅 Build 3Y Monthly Map (1x/mo)</button>
+        <a id="dlMonthlyBtn" class="btn" href="/api/monthly_map" style="display:none;text-decoration:none">⬇ monthly_map.json</a>
+      </div>
+      <div id="revMonthlyInfo" style="font-size:11px;color:#64748b;margin-top:6px"></div>
     </div>
     <div id="revOut"></div>
   </div>
@@ -2840,7 +3471,7 @@ HTML_PAGE = """<!DOCTYPE html>
 </div>
 
 <script>
-let SECTORS = [], STRUCT_ROWS = [], SQUEEZE_ROWS = [], SQ_FILTER = 'ALL', DESK_SUB = 'trending', DESK_INTERVAL = 3, STRUCT_TREND = 'BULLISH', H3_TURN_ONLY = false, ACTIVE_TAB = 'desk';
+let SECTORS = [], STRUCT_ROWS = [], SQUEEZE_ROWS = [], SQ_FILTER = 'ALL', REV_DATA = null, REV_FILTER = 'ALL', DESK_SUB = 'trending', DESK_INTERVAL = 3, STRUCT_TREND = 'BULLISH', H3_TURN_ONLY = false, ACTIVE_TAB = 'desk';
 let OPEN_STRUCT = null, STRUCT_LIVE_TIMER = null, STRUCT_SVG_META = null;
 
 const fmt = n => n == null ? '–' : Number(n).toLocaleString('en-IN');
@@ -3298,51 +3929,106 @@ async function pollRegime(){
   if(d.running) setTimeout(pollRegime, 4000);
 }
 
-// ---------- REVERSAL RADAR ----------
+// ---------- APEX M+W+D REVERSAL RADAR + 3-LAYER OI BUILDUP ----------
 async function runRev(retrain){
   await fetch('/api/reversals' + (retrain ? '?retrain=1' : ''), {method:'POST'});
   pollRev();
 }
 
+async function buildMonthly3Y(){
+  if(!confirm('Build 3-Year Monthly Structure Map? Uses ~650 FYERS API calls once per month.')) return;
+  await fetch('/api/reversals/build_monthly', {method:'POST'});
+  pollRev();
+}
+
+function setRevFilter(f){
+  REV_FILTER = f;
+  document.querySelectorAll('.rev-fbtn').forEach(b => b.classList.toggle('active', b.dataset.f === f));
+  renderRev();
+}
+
+function renderRev(){
+  const d = REV_DATA;
+  if(!d || d.mode === 'IDLE') return;
+  const statusBadge = d.mode === 'LIVE'
+    ? `<span class="tag t-warn blink">&#9889; LIVE (Forming 1D)</span>`
+    : `<span class="tag t-up">&#128274; LOCKED (1D Close)</span>`;
+  const filt = arr => (arr || []).filter(x => {
+    if(REV_FILTER === 'APEX') return x.tier === 'A+ APEX';
+    if(REV_FILTER === 'MW') return !!x.mw_aligned;
+    if(REV_FILTER === 'OI') return (x.oi_score || 0) > 0;
+    return true;
+  });
+  const tierBadge = t => t === 'A+ APEX'
+    ? '<span class="tag t-aplus">🔥 A+ APEX</span>'
+    : (t === 'STRONG' ? '<span class="tag t-ml">STRONG</span>' : '<span class="tag t-mid">WATCH</span>');
+
+  document.getElementById('revOut').innerHTML = [
+    ['bull', '🟢 Bottom Reversal — 1–5D CE Sniper (M+W Discount + 3-Layer OI)', d.bull_hr, filt(d.bull)],
+    ['bear', '🔴 Top Reversal — 1–5D PE Sniper (M+W Premium + 3-Layer OI)', d.bear_hr, filt(d.bear)]
+  ].map(([k, title, hr, arr]) => `
+    <div class="card">
+      <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:6px;margin-bottom:4px">
+        <h3 class="${k=='bull'?'pos':'neg'}" style="margin:0;font-size:14.5px">${title}</h3>
+        ${statusBadge}
+      </div>
+      <div style="font-size:11.5px;color:#475569;font-weight:600;margin-bottom:10px">${hr || ''}</div>
+      <div style="overflow-x:auto"><table>
+        <thead><tr>
+          <th>Stock (TV)</th>
+          <th>Tier</th>
+          <th>1–5D ML / 1–3D Fast</th>
+          <th>M + W Structure</th>
+          <th>D Confirmation (No Lag)</th>
+          <th>3-Layer OI Buildup (Fut + 5D + Opt Chain)</th>
+          <th>LTP / RVOL / CLV</th>
+          <th>Target (1.8x) / SL (0.8x)</th>
+        </tr></thead>
+        <tbody>${arr.length ? arr.map(x => `
+          <tr>
+            <td>
+              <a class="sym-link" href="https://in.tradingview.com/chart/?symbol=NSE%3A${encodeURIComponent(x.sym)}" target="_blank">${x.sym}</a>
+              <div style="font-size:10px;color:#64748b">${x.sector} • <b style="color:#0284c7">${x.sig_date || ''}</b> • <button class="btn" style="padding:1px 5px;font-size:9.5px" onclick="jumpToStruct('${x.sym}')" title="Open Weekly+3H Structure">📐</button></div>
+            </td>
+            <td>${tierBadge(x.tier)}</td>
+            <td>
+              <span class="score-box ${x.prob>=42?(k=='bull'?'s-up':'s-fall'):(x.prob>=35?(k=='bull'?'s-strong':'s-weak'):'s-mid')}">${x.prob}%</span>
+              <span class="tag t-mid" title="1–3 Day Fast Impulse Probability">⚡${x.fast_prob}%</span>
+              <div style="font-size:10px;color:#64748b;margin-top:2px">EV: <b>${x.ev>0?'+':''}${x.ev}R</b></div>
+            </td>
+            <td style="font-size:10.5px">
+              <div><span class="tag ${/BULL/.test(x.m_tag)?'t-up':'t-fall'}" style="padding:1px 6px;font-size:9.5px">${x.m_tag || 'M-N/A'}</span></div>
+              <div style="margin-top:3px"><span class="tag ${/BULL/.test(x.w_tag)?'t-up':'t-fall'}" style="padding:1px 6px;font-size:9.5px">${x.w_tag || 'W-N/A'}</span></div>
+            </td>
+            <td style="font-size:11px;font-weight:600;white-space:normal;min-width:130px">${x.tags}</td>
+            <td style="font-size:10.5px">
+              <div><span class="tag ${x.oi_cls || 't-mid'}" style="padding:2px 6px;font-size:10px">${x.oi_badge || '–'}</span></div>
+              <div style="margin-top:2px;color:#334155"><b>${x.oi_quad || '–'}</b> ${x.oi!=null?(x.oi>0?'+':'')+x.oi+'%':''}${x.oi_5d!=null?` • 5D: <b>${x.oi_5d>0?'+':''}${x.oi_5d}%</b>`:''}</div>
+              <div style="color:#64748b">${x.opt_bias || '–'}${x.cw&&x.pw?` • W:${x.pw}/${x.cw}`:''}</div>
+            </td>
+            <td>
+              <strong>&#8377;${x.ltp}</strong> <span class="${x.chg>=0?'pos':'neg'}" style="font-size:10.5px">${x.chg>0?'+':''}${x.chg}%</span>
+              <div style="font-size:10px;color:#64748b">${x.rvol}x | CLV ${x.clv}%</div>
+            </td>
+            <td style="font-size:11.5px"><span class="pos">&#8377;${x.tgt}</span> / <span class="neg">&#8377;${x.sl}</span></td>
+          </tr>`).join('') : `<tr><td colspan="8" style="text-align:center;padding:16px;color:#64748b">No setups match this filter right now.</td></tr>`}
+        </tbody>
+      </table></div>
+    </div>`).join('');
+}
+
 async function pollRev(){
   const r = await fetch('/api/reversals');
+  if(r.status === 401){ location.href = '/login'; return; }
   const d = await r.json();
-  document.getElementById('revMsg').innerText = d.msg;
-  if(d.mode !== 'IDLE'){
-    const statusBadge = d.mode === 'LIVE'
-      ? `<span class="tag t-warn blink">&#9889; LIVE (Forming 1D)</span>`
-      : `<span class="tag t-up">&#128274; LOCKED (1D Close)</span>`;
-    document.getElementById('revOut').innerHTML = [
-      ['bull', '🟢 Bottom Reversal (1:2 CE Sniper)', d.bull_hr, d.bull || []],
-      ['bear', '🔴 Top Reversal (1:2 PE Sniper)', d.bear_hr, d.bear || []]
-    ].map(([k, title, hr, arr]) => `
-      <div class="card">
-        <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:6px;margin-bottom:4px">
-          <h3 class="${k=='bull'?'pos':'neg'}" style="margin:0">${title}</h3>
-          ${statusBadge}
-        </div>
-        <div style="font-size:11.5px;color:#64748b;margin-bottom:10px">${hr || ''}</div>
-        <div style="overflow-x:auto"><table>
-          <thead><tr><th>Stock (TV)</th><th>Meta-ML %</th><th>Weekly</th><th>Confluence</th><th>Futures OI</th><th>RVOL / CLV</th><th>LTP</th><th>Target (1.6x) / SL (0.8x) [1:2]</th></tr></thead>
-          <tbody>${arr.length ? arr.map(x => `
-            <tr>
-              <td>
-                <a class="sym-link" href="https://in.tradingview.com/chart/?symbol=NSE%3A${encodeURIComponent(x.sym)}" target="_blank">${x.sym}</a>
-                <div style="font-size:10px;color:#64748b">${x.sector} • <b style="color:#0284c7">${x.sig_date || ''}</b></div>
-              </td>
-              <td><span class="score-box ${k=='bull'?'s-up':'s-fall'}">${x.prob}%</span></td>
-              <td><span class="tag ${/BULL/.test(x.w_tag)?'t-up':'t-fall'}">${x.w_tag}</span></td>
-              <td style="font-size:11px;font-weight:600">${x.tags}</td>
-              <td><span class="tag ${/COVERING|UNWIND/.test(x.oi_tag)?'t-warn':/FRESH/.test(x.oi_tag)?'t-up':'t-mid'}">${x.oi_tag}</span> <span style="font-size:10.5px;color:#64748b">${x.oi!=null?(x.oi>0?'+':'')+x.oi+'%':''}</span></td>
-              <td>${x.rvol}x | ${x.clv}%</td>
-              <td><strong>&#8377;${x.ltp}</strong></td>
-              <td style="font-size:11.5px"><span class="pos">&#8377;${x.tgt}</span> / <span class="neg">&#8377;${x.sl}</span></td>
-            </tr>`).join('') : `<tr><td colspan="8" style="text-align:center;padding:14px;color:#64748b">No high-conviction absorption setups right now.</td></tr>`}
-          </tbody>
-        </table></div>
-      </div>`).join('');
-  }
-  if(d.running) setTimeout(pollRev, 4000);
+  if(d.api_count != null) updateApiBadge(d.api_count);
+  REV_DATA = d;
+  document.getElementById('revMsg').innerText = d.msg || '';
+  document.getElementById('revMonthlyInfo').innerText = d.monthly_status || '';
+  const dlBtn = document.getElementById('dlMonthlyBtn');
+  if(dlBtn) dlBtn.style.display = d.has_monthly_file ? 'inline-block' : 'none';
+  renderRev();
+  if(d.running || d.monthly_running) setTimeout(pollRev, 4000);
 }
 
 // ---------- MARKET STRUCTURE (WEEKLY + 3H + LIVE 15M BLINKING CMP) ----------
