@@ -167,7 +167,7 @@ def require_access():
         return jsonify(error="Admin only."), 403
     if SHARE_STATE["on"]:
         return
-    if request.path.startswith("/api/"):
+    if request.path.startswith("/api/") or request.path in ("/pro/data", "/o930/data"):
         return jsonify(error="Dashboard is currently private."), 401
     return redirect("/login")
 
@@ -2677,6 +2677,8 @@ HTML_PAGE = """<!DOCTYPE html>
   <button class="tab-btn" data-tab="rev" onclick="switchTab('rev',this)">🔄 Reversal Radar</button>
   <button class="tab-btn" data-tab="sector" onclick="switchTab('sector',this)">🧭 Sector Matrix</button>
   <button class="tab-btn" data-tab="struct" onclick="switchTab('struct',this)">📐 Structure</button>
+  <a class="tab-btn" href="/pro" style="text-decoration:none">⚡ Trade Desk</a>
+  <a class="tab-btn" href="/o930" style="text-decoration:none">⏰ 9:30 Radar</a>
 </nav>
 
 <div class="wrap">
@@ -3554,6 +3556,28 @@ setInterval(() => {
 </script>
 </body>
 </html>"""
+
+# ---------- OPTIONAL MODULES: /pro (TRADE DESK) & /o930 (9:30 RADAR) ----------
+try:
+    import pro as _pro_mod
+    app.register_blueprint(_pro_mod.init({
+        "api": api, "fno": fno, "INDEX": INDEX, "S": S, "LIVE_OHLC": LIVE_OHLC,
+        "WEEKLY_MAP": WEEKLY_MAP, "DESK_CACHE": DESK_CACHE, "API_USAGE": API_USAGE,
+        "REGIME": REGIME, "desk": desk, "get_daily_cached": get_daily_cached,
+        "connected": connected, "is_admin": is_admin, "is_trading_day": is_trading_day,
+        "discover_gemini_models": discover_gemini_models,
+    }))
+except Exception as _pro_err:
+    print("pro blueprint skipped:", _pro_err)
+
+try:
+    import open930 as _o930_mod
+    app.register_blueprint(_o930_mod.init(
+        api=api, fno=fno, sector=SECTOR, connected=connected,
+        admin=is_admin, api_usage=API_USAGE, is_trading_day=is_trading_day
+    ))
+except Exception as _o930_err:
+    print("open930 blueprint skipped:", _o930_err)
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 5000))
