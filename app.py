@@ -20,7 +20,7 @@ except Exception:
 
 app = Flask(__name__)
 APP_PASSWORD = os.environ.get("APP_PASSWORD", "").strip()
-app.secret_key = hashlib.sha256((APP_PASSWORD + "quantflow_v84_secret").encode()).hexdigest()
+app.secret_key = hashlib.sha256((APP_PASSWORD + "quantflow_v85_secret").encode()).hexdigest()
 
 CONFIG_FILE = "fyers_config.json"
 FLOW_LOG_FILE = "flow_signals_log.json"
@@ -973,41 +973,62 @@ def record_all_indices():
         except Exception:
             pass
 
-# ---------- 3. ML NEXT DAY RADAR (TRIPLE-BARRIER + EDGE FILTER + ROLLOVER-SAFE OI) ----------
+# ---------- 3. ML NEXT DAY RADAR (1:2 PURE TARGET-VS-SL + META-GATE + 3-MODEL ENSEMBLE) ----------
 def features(c):
     a = np.array(c, float)
+    if len(a) < 65:
+        return []
     ts, o, h, l, cl, v = a[:, :6].T
     tr = np.maximum(h[1:], cl[:-1]) - np.minimum(l[1:], cl[:-1])
     ema = [cl[0]]
     for x in cl[1:]:
         ema.append(ema[-1] + (x - ema[-1]) * 2 / 21)
     out = []
-    for i in range(25, len(cl)):
-        atr = tr[i-14:i].mean() or 1
-        r = (h[i] - l[i]) or 0.05
-        clv = (2 * cl[i] - h[i] - l[i]) / r
-        rv = math.log((v[i] + 1) / (v[i-20:i].mean() + 1))
-        lo5, hi5 = l[i-5:i].min(), h[i-5:i].max()
+    for i in range(60, len(cl)):
+        atr = float(tr[i-14:i].mean()) or 1.0
+        atr5 = float(tr[i-5:i].mean()) or atr
+        atr20 = float(tr[i-20:i].mean()) or atr
+        r = float(h[i] - l[i]) or 0.05
+        clv = (2.0 * cl[i] - h[i] - l[i]) / r
+        rv = math.log((v[i] + 1.0) / (float(v[i-20:i].mean()) + 1.0))
+        sma50 = float(cl[i-50:i].mean())
+        lo5, hi5 = float(l[i-5:i].min()), float(h[i-5:i].max())
+        lo20, hi20 = float(l[i-20:i].min()), float(h[i-20:i].max())
+        lo60, hi60 = float(l[i-60:i].min()), float(h[i-60:i].max())
+        pos60 = (cl[i] - lo60) / max(hi60 - lo60, 0.05)
+
+        bull_ok = (cl[i] >= ema[i] or (cl[i] > cl[i-5] and clv > 0.15)) and (clv > -0.15)
+        bear_ok = (cl[i] <= ema[i] or (cl[i] < cl[i-5] and clv < -0.15)) and (clv < 0.15)
+        above_ema = float(cl[i] > ema[i])
+
         f = [
-            (cl[i]-cl[i-1])/atr, (cl[i]-cl[i-5])/atr, clv, rv, r/atr,
-            float(r <= (h[i-6:i+1]-l[i-6:i+1]).min()),
-            (cl[i]-h[i-20:i].max())/atr, (cl[i]-l[i-20:i].min())/atr, (cl[i]-ema[i])/atr,
+            (cl[i] - cl[i-1]) / atr, (cl[i] - cl[i-5]) / atr, (cl[i] - cl[i-20]) / atr,
+            clv, rv, r / atr, float(r <= (h[i-6:i+1] - l[i-6:i+1]).min()),
+            (cl[i] - hi20) / atr, (cl[i] - lo20) / atr,
+            (cl[i] - ema[i]) / atr, (cl[i] - sma50) / atr, (ema[i] - sma50) / atr,
+            atr5 / max(atr20, 0.05), pos60,
             float(l[i] < lo5 < cl[i]), float(h[i] > hi5 > cl[i]), clv * rv
         ]
-        y_ret = cl[i+1] / cl[i] - 1 if i + 1 < len(cl) else np.nan
+
+        y_ret = cl[i+1] / cl[i] - 1.0 if i + 1 < len(cl) else np.nan
         tb_up = tb_dn = np.nan
-        if i + 2 < len(cl):
-            u_tgt, u_sl = cl[i] + 1.5 * atr, cl[i] - 1.0 * atr
-            d_tgt, d_sl = cl[i] - 1.5 * atr, cl[i] + 1.0 * atr
-            tb_up = 0
-            for k in (1, 2):
-                if l[i+k] <= u_sl: tb_up = 0; break
-                if h[i+k] >= u_tgt: tb_up = 1; break
-            tb_dn = 0
-            for k in (1, 2):
-                if h[i+k] >= d_sl: tb_dn = 0; break
-                if l[i+k] <= d_tgt: tb_dn = 1; break
-        out.append((int(ts[i]), f, y_ret, tb_up, tb_dn, h[i], l[i], cl[i], atr))
+        u_days = d_days = np.nan
+        max_k = min(25, len(cl) - 1 - i)
+        if max_k >= 1:
+            u_tgt, u_sl = cl[i] + 2.0 * atr, cl[i] - 1.0 * atr
+            d_tgt, d_sl = cl[i] - 2.0 * atr, cl[i] + 1.0 * atr
+            for k in range(1, max_k + 1):
+                if l[i+k] <= u_sl:
+                    tb_up, u_days = 0.0, float(k); break
+                if h[i+k] >= u_tgt:
+                    tb_up, u_days = 1.0, float(k); break
+            for k in range(1, max_k + 1):
+                if h[i+k] >= d_sl:
+                    tb_dn, d_days = 0.0, float(k); break
+                if l[i+k] <= d_tgt:
+                    tb_dn, d_days = 1.0, float(k); break
+
+        out.append((int(ts[i]), f, y_ret, tb_up, tb_dn, u_days, d_days, bull_ok, bear_ok, above_ema, h[i], l[i], cl[i], atr))
     return out
 
 def radar_job():
@@ -1019,84 +1040,137 @@ def radar_job():
                 c = get_daily_cached(s)
                 if cut and c and datetime.fromtimestamp(c[-1][0], IST).strftime("%Y-%m-%d") == today():
                     c = c[:-1]
-                if len(c) >= 60:
-                    for d, f, yr, tbu, tbd, hi, lo, cl, atr in features(c):
-                        days[d].append((s, f, yr, tbu, tbd, hi, lo, cl, atr))
+                if len(c) >= 65:
+                    for row in features(c):
+                        days[row[0]].append((s,) + row[1:])
             except Exception:
                 pass
-        RADAR["msg"] = "Triple-Barrier ML: Training Bull & Bear Champions..."
+        RADAR["msg"] = "1:2 Pure Target-vs-SL ML: Building RS + Breadth Features..."
         data = {}
         for d in sorted(days):
             if len(days[d]) < 50:
                 continue
-            X = np.array([r[1] for r in days[d]])
-            X[:, :2] -= np.median(X[:, :2], axis=0)
-            yr = np.array([r[2] for r in days[d]])
-            tbu = np.array([r[3] for r in days[d]])
-            tbd = np.array([r[4] for r in days[d]])
-            data[d] = (X, yr - np.nanmedian(yr), tbu, tbd, days[d])
-        keys = sorted(data)
-        lab = [d for d in keys[:-2] if not np.isnan(data[d][2]).all()]
-        train, test = lab[:-40], lab[-40:]
-        X_tr = np.vstack([data[d][0] for d in train])
-        Yu_tr = np.concatenate([data[d][2] for d in train]).astype(int)
-        Yd_tr = np.concatenate([data[d][3] for d in train]).astype(int)
+            raw_rows = days[d]
+            X = np.array([r[1] for r in raw_rows], float)
+            X[:, :3] -= np.median(X[:, :3], axis=0)
+            breadth = float(np.mean([r[9] for r in raw_rows]))
+            X = np.c_[X, np.full(len(X), breadth)]
+            yr = np.array([r[2] for r in raw_rows], float)
+            med_yr = float(np.nanmedian(yr)) if not np.isnan(yr).all() else 0.0
+            tbu = np.array([r[3] for r in raw_rows], float)
+            tbd = np.array([r[4] for r in raw_rows], float)
+            udays = np.array([r[5] for r in raw_rows], float)
+            ddays = np.array([r[6] for r in raw_rows], float)
+            bok = np.array([r[7] for r in raw_rows], bool)
+            sok = np.array([r[8] for r in raw_rows], bool)
+            data[d] = (X, yr - med_yr, tbu, tbd, udays, ddays, bok, sok, raw_rows)
 
-        def fit_lr(X, Y):
+        keys = sorted(data)
+        lab = [d for d in keys[:-1] if np.sum(~np.isnan(data[d][2])) >= 25 and np.sum(~np.isnan(data[d][3])) >= 25]
+        if len(lab) < 55:
+            raise Exception("Insufficient resolved 1:2 history for Next Day ML")
+        test_n = min(40, max(20, len(lab) // 3))
+        purge = 10 if len(lab) > test_n + 25 else 3
+        train, test = lab[:-(test_n + purge)], lab[-test_n:]
+
+        def gather(d_list, lbl_i, gate_i):
+            Xs, Ys = [], []
+            for d in d_list:
+                X, _, tbu, tbd, _, _, bok, sok, _ = data[d]
+                y = tbu if lbl_i == 2 else tbd
+                g = bok if gate_i == 6 else sok
+                m = g & (~np.isnan(y))
+                if m.any():
+                    Xs.append(X[m]); Ys.append(y[m].astype(int))
+            return np.vstack(Xs), np.concatenate(Ys)
+
+        Xu_tr, Yu_tr = gather(train, 2, 6)
+        Xd_tr, Yd_tr = gather(train, 3, 7)
+
+        def eval_side(fn, lbl_i, day_i, gate_i, sgn):
+            hits, edges, d_list = [], [], []
+            for d in test:
+                X, yret, tbu, tbd, ud, dd, bok, sok, _ = data[d]
+                y = tbu if lbl_i == 2 else tbd
+                ds = ud if day_i == 4 else dd
+                g = bok if gate_i == 6 else sok
+                valid = np.where(g & (~np.isnan(y)))[0]
+                if len(valid) == 0:
+                    continue
+                p = fn(X[valid])
+                top_local = np.argsort(p)[-min(5, len(valid)):]
+                top_idx = valid[top_local]
+                hits += list(y[top_idx] == 1.0)
+                edges += [sgn * yret[k] for k in top_idx if not np.isnan(yret[k])]
+                d_list += [ds[k] for k in top_idx if not np.isnan(ds[k])]
+            hr = float(np.mean(hits)) if hits else 0.0
+            ed = float(np.mean(edges)) if edges else 0.0
+            avg_d = float(np.mean(d_list)) if d_list else 0.0
+            return hr, ed, avg_d, len(hits)
+
+        def fit_fallback_lr(X, Y):
             mu, sd = X.mean(0), X.std(0) + 1e-9
             Z = np.c_[np.ones(len(X)), np.clip((X - mu) / sd, -4, 4)]
             w = np.zeros(Z.shape[1])
-            for _ in range(450):
+            for _ in range(400):
                 p = 1 / (1 + np.exp(-Z @ w))
-                w -= 0.3 * (Z.T @ (p - Y) / len(Y) + 0.01 * w)
+                w -= 0.25 * (Z.T @ (p - Y) / len(Y) + 0.02 * w)
             return lambda M: 1 / (1 + np.exp(-np.c_[np.ones(len(M)), np.clip((M - mu) / sd, -4, 4)] @ w))
 
-        def eval_side(fn, side_idx, sgn):
-            hits, edges = [], []
-            for d in test:
-                p = fn(data[d][0])
-                idx = np.argsort(p)[-5:]
-                hits += list(data[d][side_idx][idx] == 1)
-                edges += list(sgn * data[d][1][idx])
-            return float(np.mean(hits)), float(np.mean(edges))
+        def train_champion(X_tr, Y_tr, lbl_i, day_i, gate_i, sgn):
+            cands = []
+            if LogisticRegression is not None and StandardScaler is not None:
+                sc = StandardScaler()
+                Xz = sc.fit_transform(X_tr)
+                lr = LogisticRegression(C=0.35, max_iter=300).fit(Xz, Y_tr)
+                cands.append(("Logistic", lambda M, m=lr, s=sc: m.predict_proba(s.transform(M))[:, 1]))
+            else:
+                cands.append(("Logistic", fit_fallback_lr(X_tr, Y_tr)))
+            if HistGradientBoostingClassifier is not None:
+                gb = HistGradientBoostingClassifier(max_iter=70, max_depth=3, learning_rate=0.05, min_samples_leaf=30, l2_regularization=1.0, random_state=42).fit(X_tr, Y_tr)
+                cands.append(("GBoost", lambda M, m=gb: m.predict_proba(M)[:, 1]))
+            if ExtraTreesClassifier is not None:
+                et = ExtraTreesClassifier(n_estimators=70, max_depth=6, min_samples_leaf=20, random_state=42, n_jobs=1).fit(X_tr, Y_tr)
+                cands.append(("ExtraTrees", lambda M, m=et: m.predict_proba(M)[:, 1]))
+            if len(cands) >= 3:
+                fns = [c[1] for c in cands]
+                cands.append(("Ensemble3", lambda M, fs=fns: np.mean([f(M) for f in fs], axis=0)))
 
-        lr_u, lr_d = fit_lr(X_tr, Yu_tr), fit_lr(X_tr, Yd_tr)
-        hr_u, ed_u = eval_side(lr_u, 2, 1)
-        hr_d, ed_d = eval_side(lr_d, 3, -1)
-        fn_u, fn_d, name_u, name_d = lr_u, lr_d, "Logistic", "Logistic"
+            best = None
+            for nm, fn in cands:
+                hr, ed, ad, cnt = eval_side(fn, lbl_i, day_i, gate_i, sgn)
+                if best is None or hr > best[1]:
+                    best = (nm, hr, ed, ad, cnt, fn)
+            return best
 
-        if HistGradientBoostingClassifier is not None:
-            RADAR["msg"] = "Triple-Barrier ML: Testing GBoost vs Logistic on 40D..."
-            gb_u = HistGradientBoostingClassifier(max_iter=65, max_depth=3, learning_rate=0.05, min_samples_leaf=25, random_state=42).fit(X_tr, Yu_tr)
-            gb_d = HistGradientBoostingClassifier(max_iter=65, max_depth=3, learning_rate=0.05, min_samples_leaf=25, random_state=42).fit(X_tr, Yd_tr)
-            f_gbu = lambda M: gb_u.predict_proba(M)[:, 1]
-            f_gbd = lambda M: gb_d.predict_proba(M)[:, 1]
-            gh_u, ge_u = eval_side(f_gbu, 2, 1)
-            gh_d, ge_d = eval_side(f_gbd, 3, -1)
-            if gh_u > hr_u:
-                fn_u, hr_u, ed_u, name_u = f_gbu, gh_u, ge_u, "GBoost"
-            if gh_d > hr_d:
-                fn_d, hr_d, ed_d, name_d = f_gbd, gh_d, ge_d, "GBoost"
+        RADAR["msg"] = "1:2 ML: Benchmarking Logistic vs GBoost vs ExtraTrees vs Ensemble..."
+        name_u, hr_u, ed_u, ad_u, cnt_u, fn_u = train_champion(Xu_tr, Yu_tr, 2, 4, 6, 1)
+        name_d, hr_d, ed_d, ad_d, cnt_d, fn_d = train_champion(Xd_tr, Yd_tr, 3, 5, 7, -1)
 
-        Xl, _, _, _, rows = data[keys[-1]]
+        Xl, _, _, _, _, _, bok_l, sok_l, rows = data[keys[-1]]
         Pu, Pd = fn_u(Xl), fn_d(Xl)
         res = {}
-        for name, side, P, hr, ed, cname in (
-            ("bull", 1, Pu, hr_u, ed_u, name_u),
-            ("bear", -1, Pd, hr_d, ed_d, name_d)
+        for name, side, P, P_opp, gate, hr, ed, ad, cnt, cname in (
+            ("bull", 1, Pu, Pd, bok_l, hr_u, ed_u, ad_u, cnt_u, name_u),
+            ("bear", -1, Pd, Pu, sok_l, hr_d, ed_d, ad_d, cnt_d, name_d)
         ):
-            idx = np.argsort(P)[::-1][:12]
+            cand_idx = [j for j in range(len(rows)) if gate[j] and P[j] >= P_opp[j]]
+            if len(cand_idx) < 5:
+                cand_idx = [j for j in range(len(rows)) if gate[j]]
+            cand_idx.sort(key=lambda j: P[j], reverse=True)
             picks = []
-            for j in idx:
-                s, f, _, _, _, hi, lo, cl, atr = rows[j]
+            for j in cand_idx[:12]:
+                s = rows[j][0]
+                hi, lo, cl, atr = rows[j][10], rows[j][11], rows[j][12], rows[j][13]
                 x = Xl[j]
                 RADAR["msg"] = f"Checking Rollover-Safe Futures OI: {s}"
                 votes = []
-                if side * x[8] > 0 and side * x[1] > 0: votes.append("Trend")
-                if (side == 1 and x[6] > -0.5) or (side == -1 and x[7] < 0.5): votes.append("Breakout")
-                if x[5]: votes.append("NR7")
-                if x[3] > 0 and side * x[2] > 0.5: votes.append("Volume")
-                if x[9 if side == 1 else 10]: votes.append("Sweep")
+                if side * x[9] > 0 and side * x[10] > 0: votes.append("HTF Trend")
+                if side * x[2] > 0.4: votes.append("20D RS")
+                if (side == 1 and x[7] > -0.5) or (side == -1 and x[8] < 0.5): votes.append("Breakout")
+                if x[6] or x[12] < 0.85: votes.append("Squeeze")
+                if x[4] > 0 and side * x[3] > 0.4: votes.append("Volume")
+                if x[14 if side == 1 else 15]: votes.append("Sweep")
                 oi = None
                 try:
                     c = candles(fut[s], 12, oi=True)
@@ -1109,25 +1183,28 @@ def radar_job():
                 except Exception:
                     pass
                 pr = float(P[j])
+                tgt = round(cl + 2.0 * atr, 2) if side == 1 else round(cl - 2.0 * atr, 2)
+                sl = round(cl - 1.0 * atr, 2) if side == 1 else round(cl + 1.0 * atr, 2)
                 picks.append({
                     "sym": s, "prob": round(pr * 100, 1), "votes": ", ".join(votes),
                     "oi": oi, "trigger": round(hi if side == 1 else lo, 2),
-                    "close": round(cl, 2), "rank": pr + 0.015 * len(votes)
+                    "tgt": tgt, "sl": sl, "close": round(cl, 2),
+                    "rank": pr + 0.012 * len(votes)
                 })
             res[name] = sorted(picks, key=lambda r: r["rank"], reverse=True)[:5]
-            low_edge = (ed * 100 < 0.20) or (hr * 100 < 35)
-            badge = "⚠️ LOW EDGE (Caution)" if low_edge else "✅ ACTIVE EDGE"
+            ev = hr * 2.0 - (1.0 - hr) * 1.0
+            badge = "✅ ACTIVE EDGE" if hr >= 0.38 else "⚠️ LOW EDGE (Caution)"
             res[name + "_test"] = (
-                f"[{cname} • Triple-Barrier 1.5R] {badge} • 40D Hit: {100*hr:.0f}%, Avg Edge: {100*ed:.2f}%"
+                f"[{cname} • Pure 1:2 Tgt/SL] {badge} • 40D Hit: {100*hr:.0f}% ({cnt} resolved) • EV: {ev:+.2f}R • Avg {ad:.1f}D"
             )
         res["date"] = datetime.fromtimestamp(keys[-1], IST).strftime("%d %b %Y")
-        RADAR["data"], RADAR["msg"] = res, f"Done • Triple-Barrier ML ({now().strftime('%H:%M IST')})"
+        RADAR["data"], RADAR["msg"] = res, f"Done • Pure 1:2 ML Radar ({now().strftime('%H:%M IST')})"
     except Exception as e:
         RADAR["msg"] = f"Failed: {str(e)[:120]}"
     finally:
         RADAR["running"] = False
 
-# ---------- 4. 2-DAY OPTION REVERSAL SNIPER ----------
+# ---------- 4. OPTION REVERSAL SNIPER (PURE 1:2 TARGET-VS-SL META-ML) ----------
 def rev_features_from_bars(bars, with_labels=True):
     a = np.array(bars, float)
     if len(a) < 65:
@@ -1135,7 +1212,7 @@ def rev_features_from_bars(bars, with_labels=True):
     ts, o, h, l, cl, v = a[:, :6].T
     tr = np.maximum(h[1:], cl[:-1]) - np.minimum(l[1:], cl[:-1])
     out = []
-    end_i = len(cl) - 3 if with_labels else len(cl)
+    end_i = len(cl) - 1 if with_labels else len(cl)
     start_i = 60 if with_labels else len(cl) - 1
     for i in range(start_i, end_i):
         atr = float(tr[i-14:i].mean()) or 1.0
@@ -1175,27 +1252,28 @@ def rev_features_from_bars(bars, with_labels=True):
             float(cl[i] > o[i]), w_mom, w_trend_soft, w_eq_dist, w_pos60
         ]
         yb = ys = None
+        bdays = sdays = None
         if with_labels:
-            b_tgt, b_sl = cl[i] + 1.2 * atr, cl[i] - 0.8 * atr
-            s_tgt, s_sl = cl[i] - 1.2 * atr, cl[i] + 0.8 * atr
-            yb = 0
-            for k in range(1, 4):
+            b_tgt, b_sl = cl[i] + 1.6 * atr, cl[i] - 0.8 * atr
+            s_tgt, s_sl = cl[i] - 1.6 * atr, cl[i] + 0.8 * atr
+            max_k = min(20, len(cl) - 1 - i)
+            for k in range(1, max_k + 1):
                 if l[i+k] <= b_sl:
-                    yb = 0; break
+                    yb, bdays = 0, k; break
                 if h[i+k] >= b_tgt:
-                    yb = 1; break
-            ys = 0
-            for k in range(1, 4):
+                    yb, bdays = 1, k; break
+            for k in range(1, max_k + 1):
                 if h[i+k] >= s_sl:
-                    ys = 0; break
+                    ys, sdays = 0, k; break
                 if l[i+k] <= s_tgt:
-                    ys = 1; break
+                    ys, sdays = 1, k; break
         meta = {
             "atr": round(atr, 2), "clv": round(clv * 100), "rvol": round(rvol, 2),
             "stretch": round(stretch20, 2),
             "bull_sw": bool(bull_sw5 or bull_sw10), "bear_sw": bool(bear_sw5 or bear_sw10),
             "in_disc": cl[i] <= eq20, "in_prem": cl[i] >= eq20,
             "bull_gate": bull_gate, "bear_gate": bear_gate,
+            "bdays": bdays, "sdays": sdays,
             "close": round(float(cl[i]), 2), "high": round(float(h[i]), 2), "low": round(float(l[i]), 2)
         }
         out.append((int(ts[i]), f, yb, ys, meta))
@@ -1212,51 +1290,62 @@ def train_reversal_model():
             c = get_daily_cached(s)
             if len(c) >= 70:
                 for ts, f, yb, ys, m in rev_features_from_bars(c, with_labels=True):
-                    if m["bull_gate"]:
-                        by_day_bull[ts].append((f, yb))
-                    if m["bear_gate"]:
-                        by_day_bear[ts].append((f, ys))
+                    if m["bull_gate"] and yb is not None:
+                        by_day_bull[ts].append((f, yb, m["bdays"]))
+                    if m["bear_gate"] and ys is not None:
+                        by_day_bear[ts].append((f, ys, m["sdays"]))
         except Exception:
             pass
 
     all_days = sorted(set(by_day_bull.keys()) | set(by_day_bear.keys()))
     if len(all_days) < 60:
         raise Exception("Not enough historical days to train Meta-ML")
-    train_days, test_days = all_days[:-40], all_days[-40:]
+    purge = 8 if len(all_days) > 65 else 2
+    train_days, test_days = all_days[:-(40 + purge)], all_days[-40:]
 
     Xb_tr = np.array([r[0] for d in train_days for r in by_day_bull[d]], float)
     yb_tr = np.array([r[1] for d in train_days for r in by_day_bull[d]], int)
     Xs_tr = np.array([r[0] for d in train_days for r in by_day_bear[d]], float)
     ys_tr = np.array([r[1] for d in train_days for r in by_day_bear[d]], int)
 
-    REV["msg"] = "Training 2-Day Option Meta-ML (1.5R Fast Impulse)..."
-    bull_clf = HistGradientBoostingClassifier(max_iter=70, max_depth=4, learning_rate=0.06, min_samples_leaf=25, random_state=42)
-    bear_clf = HistGradientBoostingClassifier(max_iter=70, max_depth=4, learning_rate=0.06, min_samples_leaf=25, random_state=42)
+    REV["msg"] = "Training Option Reversal Meta-ML (Pure 1:2 Target-vs-SL)..."
+    bull_clf = HistGradientBoostingClassifier(max_iter=70, max_depth=4, learning_rate=0.05, min_samples_leaf=25, l2_regularization=1.0, random_state=42)
+    bear_clf = HistGradientBoostingClassifier(max_iter=70, max_depth=4, learning_rate=0.05, min_samples_leaf=25, l2_regularization=1.0, random_state=42)
     bull_clf.fit(Xb_tr, yb_tr)
     bear_clf.fit(Xs_tr, ys_tr)
 
-    b_hits, s_hits = [], []
+    b_hits, b_ds, s_hits, s_ds = [], [], [], []
     for d in test_days:
         if by_day_bull[d]:
             Xt = np.array([r[0] for r in by_day_bull[d]], float)
             yt = np.array([r[1] for r in by_day_bull[d]], int)
+            dt = [r[2] for r in by_day_bull[d]]
             pb = bull_clf.predict_proba(Xt)[:, 1]
             for j in np.argsort(pb)[-2:]:
-                if pb[j] >= 0.38:
-                    b_hits.append(yt[j])
+                if pb[j] >= 0.36:
+                    b_hits.append(yt[j]); b_ds.append(dt[j])
         if by_day_bear[d]:
             Xt = np.array([r[0] for r in by_day_bear[d]], float)
             yt = np.array([r[1] for r in by_day_bear[d]], int)
+            dt = [r[2] for r in by_day_bear[d]]
             ps = bear_clf.predict_proba(Xt)[:, 1]
             for j in np.argsort(ps)[-2:]:
-                if ps[j] >= 0.38:
-                    s_hits.append(yt[j])
+                if ps[j] >= 0.36:
+                    s_hits.append(yt[j]); s_ds.append(dt[j])
 
     REV_MODEL["date"] = today()
     REV_MODEL["bull_clf"] = bull_clf
     REV_MODEL["bear_clf"] = bear_clf
-    REV_MODEL["bull_hr"] = f"40D Backtest (1.5R in 3D): {100*np.mean(b_hits):.0f}% Hit Rate ({len(b_hits)} top setups)" if b_hits else "40D Backtest: calibrating"
-    REV_MODEL["bear_hr"] = f"40D Backtest (1.5R in 3D): {100*np.mean(s_hits):.0f}% Hit Rate ({len(s_hits)} top setups)" if s_hits else "40D Backtest: calibrating"
+    if b_hits:
+        bhr = float(np.mean(b_hits)); bev = bhr * 2.0 - (1.0 - bhr)
+        REV_MODEL["bull_hr"] = f"40D Pure 1:2 Backtest: {100*bhr:.0f}% Hit ({len(b_hits)} resolved) • EV: {bev:+.2f}R • Avg {np.mean(b_ds):.1f}D"
+    else:
+        REV_MODEL["bull_hr"] = "40D Pure 1:2 Backtest: calibrating"
+    if s_hits:
+        shr = float(np.mean(s_hits)); sev = shr * 2.0 - (1.0 - shr)
+        REV_MODEL["bear_hr"] = f"40D Pure 1:2 Backtest: {100*shr:.0f}% Hit ({len(s_hits)} resolved) • EV: {sev:+.2f}R • Avg {np.mean(s_ds):.1f}D"
+    else:
+        REV_MODEL["bear_hr"] = "40D Pure 1:2 Backtest: calibrating"
 
 def rev_scan_job(force_retrain=False, lock_eod=False):
     try:
@@ -1314,7 +1403,7 @@ def rev_scan_job(force_retrain=False, lock_eod=False):
                     bull_cands.append({
                         "sym": s, "sector": SECTOR.get(s, "OTHER"), "prob": round(pr * 100, 1),
                         "w_tag": m["w_tag"], "sig_date": m["sig_date"], "ltp": m["close"],
-                        "tgt": round(m["close"] + 1.2 * m["atr"], 2),
+                        "tgt": round(m["close"] + 1.6 * m["atr"], 2),
                         "sl": round(m["close"] - 0.8 * m["atr"], 2),
                         "rvol": m["rvol"], "clv": m["clv"], "tags": ", ".join(tags) or "Absorption",
                         "oi": None, "oi_tag": "–", "rank": pr + (0.04 if m["w_dir"] == 1 else 0) + 0.02 * len(tags)
@@ -1333,7 +1422,7 @@ def rev_scan_job(force_retrain=False, lock_eod=False):
                     bear_cands.append({
                         "sym": s, "sector": SECTOR.get(s, "OTHER"), "prob": round(pr * 100, 1),
                         "w_tag": m["w_tag"], "sig_date": m["sig_date"], "ltp": m["close"],
-                        "tgt": round(m["close"] - 1.2 * m["atr"], 2),
+                        "tgt": round(m["close"] - 1.6 * m["atr"], 2),
                         "sl": round(m["close"] + 0.8 * m["atr"], 2),
                         "rvol": m["rvol"], "clv": m["clv"], "tags": ", ".join(tags) or "Distribution",
                         "oi": None, "oi_tag": "–", "rank": pr + (0.04 if m["w_dir"] == -1 else 0) + 0.02 * len(tags)
@@ -1361,7 +1450,7 @@ def rev_scan_job(force_retrain=False, lock_eod=False):
         REV["bear_hr"] = REV_MODEL["bear_hr"]
         REV["mode"] = mode_lbl
         REV["at"] = now().strftime("%H:%M:%S IST")
-        REV["msg"] = f"{'⚡ LIVE 1D Forming Candle (Blinking)' if is_live else '🔒 EOD 1D Close LOCKED'} • Updated {REV['at']}"
+        REV["msg"] = f"{'⚡ LIVE 1D Forming Candle (Blinking)' if is_live else '🔒 EOD 1D Close LOCKED'} • Pure 1:2 • Updated {REV['at']}"
     except Exception as e:
         REV["msg"] = f"Failed: {str(e)[:120]}"
     finally:
@@ -2524,7 +2613,7 @@ HTML_PAGE = """<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>QuantFlow Master v8.4</title>
+<title>QuantFlow Master v8.5</title>
 <style>
   *{box-sizing:border-box;font-family:system-ui,-apple-system,sans-serif}
   body{margin:0;background:#f4f6f9;color:#111827}
@@ -2575,7 +2664,7 @@ HTML_PAGE = """<!DOCTYPE html>
 </head>
 <body>
 <header>
-  <div class="brand">Quant<span>Flow</span> v8.4</div>
+  <div class="brand">Quant<span>Flow</span> v8.5</div>
   <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
     <button class="btn" style="background:#7c3aed;color:#fff;padding:5px 10px" onclick="toggleAiBrief()">&#129302; AI Brief</button>
     <span class="badge {{ 'ok' if connected else 'off' }}">{{ 'FYERS LIVE' if connected else 'NOT CONNECTED' }}</span>
@@ -2705,7 +2794,7 @@ HTML_PAGE = """<!DOCTYPE html>
   <div id="view-rev" class="view">
     <div class="card">
       <div class="controls" style="margin-bottom:4px">
-        <strong style="font-size:15px">🔄 Reversal Radar (2-Day Option Meta-ML • 1.5R in 3D • Hard Absorption)</strong>
+        <strong style="font-size:15px">🔄 Reversal Radar (Pure 1:2 Target-vs-SL Meta-ML • Hard Absorption)</strong>
         <button class="btn" style="background:#0284c7;color:#fff;margin-left:auto" onclick="runRev(false)">&#9889; Scan 1D Reversals</button>
       </div>
       <div id="revMsg" style="font-size:12px;color:#0284c7;font-weight:700">Live market-e forming 1D candle blink korbe; 3:35 PM close-e LOCK hoye jabe.</div>
@@ -2717,7 +2806,7 @@ HTML_PAGE = """<!DOCTYPE html>
   <div id="view-radar" class="view">
     <div class="card">
       <div class="controls" style="margin-bottom:4px">
-        <strong style="font-size:15px">🔮 ML Next Day Radar (Triple-Barrier 1.5R + Edge Filter)</strong>
+        <strong style="font-size:15px">🔮 ML Next Day Radar (Pure 1:2 Target-vs-SL • 3-Model Ensemble)</strong>
         <button class="btn" style="background:#0284c7;color:#fff;margin-left:auto" onclick="runRadar()">Run ML Radar</button>
       </div>
       <div id="radarMsg" style="font-size:12px;color:#0284c7;font-weight:700">Auto-runs at 3:35 PM IST.</div>
@@ -3331,7 +3420,7 @@ async function pollRev(){
         </div>
         <div style="font-size:11.5px;color:#64748b;margin-bottom:10px">${hr || ''}</div>
         <div style="overflow-x:auto"><table>
-          <thead><tr><th>Stock (TV)</th><th>Meta-ML %</th><th>Weekly</th><th>Confluence</th><th>Futures OI</th><th>RVOL / CLV</th><th>LTP</th><th>Target (1.2x) / SL</th></tr></thead>
+          <thead><tr><th>Stock (TV)</th><th>Meta-ML %</th><th>Weekly</th><th>Confluence</th><th>Futures OI</th><th>RVOL / CLV</th><th>LTP</th><th>Target (1.6x) / SL (0.8x) [1:2]</th></tr></thead>
           <tbody>${arr.length ? arr.map(x => `
             <tr>
               <td>
@@ -3368,12 +3457,13 @@ async function pollRadar(){
         <h3 class="${k=='bull'?'pos':'neg'}" style="margin:0 0 4px">${k=='bull'?'🟢 Top 5 Bullish':'🔴 Top 5 Bearish'} (From ${d.data.date})</h3>
         <div style="font-size:11.5px;color:#64748b;margin-bottom:10px">${d.data[k+'_test']}</div>
         <div style="overflow-x:auto"><table>
-          <thead><tr><th>Stock (TV)</th><th>ML Prob %</th><th>Trigger</th><th>Agreeing Models</th><th>Fut OI %</th><th>Close</th></tr></thead>
+          <thead><tr><th>Stock (TV)</th><th>1:2 Prob %</th><th>Trigger</th><th>Target (2.0x) / SL (1.0x)</th><th>Agreeing Models</th><th>Fut OI %</th><th>Close</th></tr></thead>
           <tbody>${d.data[k].map(x => `
             <tr>
               <td><a class="sym-link" href="https://in.tradingview.com/chart/?symbol=NSE%3A${encodeURIComponent(x.sym)}" target="_blank">${x.sym}</a></td>
               <td><strong>${x.prob}%</strong></td>
               <td class="${k=='bull'?'pos':'neg'}">${k=='bull'?'Above ':'Below '}&#8377;${x.trigger}</td>
+              <td style="font-size:11.5px"><span class="pos">&#8377;${x.tgt}</span> / <span class="neg">&#8377;${x.sl}</span></td>
               <td style="font-size:11px">${x.votes || '–'}</td>
               <td class="${(x.oi||0)>=0?'pos':'neg'}">${x.oi != null ? x.oi+'%' : '–'}</td>
               <td>&#8377;${x.close}</td>
