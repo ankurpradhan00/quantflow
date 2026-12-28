@@ -20,11 +20,12 @@ except Exception:
 
 app = Flask(__name__)
 APP_PASSWORD = os.environ.get("APP_PASSWORD", "").strip()
-app.secret_key = hashlib.sha256((APP_PASSWORD + "quantflow_v92_secret").encode()).hexdigest()
+app.secret_key = hashlib.sha256((APP_PASSWORD + "quantflow_v95_secret").encode()).hexdigest()
 
 CONFIG_FILE = "fyers_config.json"
 SHARE_FILE = "share_state.json"
 TRENDING_OI_FILE = "trending_oi_log.json"
+API_USAGE_FILE = "api_usage.json"
 IST = timezone(timedelta(hours=5, minutes=30))
 BASE = "https://api-t1.fyers.in"
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
@@ -101,10 +102,14 @@ H1_CACHE = {}
 WEEKLY_MAP = {}
 M15_CACHE = {}
 DESK_CACHE = {}
-HW_CACHE = {}
+HW_SPARK_CACHE = {}
+API_USAGE = {'date': '', 'count': 0, 'limit_hit_until': 0.0}
+API_USAGE_LOCK = threading.Lock()
 TRENDING_OI = {"session_date": "", "series": {}}
 TRENDING_LOCK = threading.Lock()
 EOD_DONE = {"date": ""}
+PRELOAD_DONE = {"date": "", "running": False}
+LAST_RUN = {"desk": 0.0, "sector": 0.0, "pulse": 0.0, "rev": 0.0, "h1": 0.0, "h3": 0.0}
 LOCK, LAST = threading.Lock(), [0.0]
 
 # ---------- WEBSOCKET LIVE TICK ENGINE (SPOT ONLY, LITEMODE=FALSE) ----------
@@ -255,6 +260,36 @@ def maybe_reset_trending_oi():
 
 load_trending_oi()
 
+def load_api_usage():
+    if os.path.exists(API_USAGE_FILE):
+        try:
+            with open(API_USAGE_FILE, "r") as f:
+                d = json.load(f)
+                if d.get("date") == today():
+                    API_USAGE["date"] = d["date"]
+                    API_USAGE["count"] = int(d.get("count", 0))
+        except Exception:
+            pass
+
+def bump_api_usage(limit_hit=False):
+    td = today()
+    with API_USAGE_LOCK:
+        if API_USAGE["date"] != td:
+            API_USAGE["date"] = td
+            API_USAGE["count"] = 0
+            API_USAGE["limit_hit_until"] = 0.0
+        API_USAGE["count"] += 1
+        if limit_hit:
+            API_USAGE["limit_hit_until"] = time.time() + 1800
+        if limit_hit or API_USAGE["count"] % 5 == 0:
+            try:
+                with open(API_USAGE_FILE, "w") as f:
+                    json.dump({"date": API_USAGE["date"], "count": API_USAGE["count"]}, f)
+            except Exception:
+                pass
+
+load_api_usage()
+
 # ---------- FYERS CONFIG & API ----------
 def load_config():
     cfg = {
@@ -343,17 +378,31 @@ def get_redirect_uri():
     return f"{scheme}://{host}/callback"
 
 def api(path, **params):
+    if time.time() < API_USAGE.get("limit_hit_until", 0):
+        raise Exception("FYERS daily 5,000 API limit reached — paused to protect quota (resets next morning).")
     cfg = load_config()
-    with LOCK:
-        time.sleep(max(0, 1.25 - (time.time() - LAST[0])))
-        LAST[0] = time.time()
-    r = requests.get(
-        BASE + path, params=params, timeout=14,
-        headers={"Authorization": f"{cfg['app_id']}:{cfg['access_token']}", "User-Agent": UA}
-    ).json()
-    if r.get("s") != "ok":
-        raise Exception(str(r.get("message") or r)[:150])
-    return r
+    hdrs = {"Authorization": f"{cfg['app_id']}:{cfg['access_token']}", "User-Agent": UA}
+    for attempt in range(2):
+        with LOCK:
+            time.sleep(max(0, 0.42 - (time.time() - LAST[0])))
+            LAST[0] = time.time()
+        resp = requests.get(BASE + path, params=params, timeout=14, headers=hdrs)
+        if resp.status_code == 429 and attempt == 0:
+            time.sleep(2.0)
+            continue
+        r = resp.json()
+        if r.get("s") != "ok":
+            msg = str(r.get("message") or r)[:160]
+            low = msg.lower()
+            if ("rate limit" in low or "too many" in low) and attempt == 0:
+                time.sleep(2.0)
+                continue
+            hit_cap = ("5,000" in msg) or ("5000" in msg) or ("plan limit" in low) or ("requests/day" in low)
+            bump_api_usage(limit_hit=hit_cap)
+            raise Exception(msg)
+        bump_api_usage(limit_hit=False)
+        return r
+    raise Exception("FYERS rate limit retry exhausted")
 
 def fno():
     if S["fno_date"] != today() or not S["fno"]:
@@ -475,39 +524,45 @@ def get_heavyweights(u):
     hw_list = HEAVYWEIGHTS.get(u)
     if not hw_list:
         return []
-    ckey = (today(), u)
-    cached = HW_CACHE.get(ckey)
-    sparks = cached["sparks"] if (cached and time.time() - cached["ts"] < 300) else {}
-    if not sparks:
-        td = today()
-        for sym in hw_list:
+    td = today()
+    now_ts = time.time()
+    for sym in hw_list:
+        sc = HW_SPARK_CACHE.get((td, sym))
+        if not sc or (now_ts - sc["ts"] >= 900):
             try:
                 c = api("/data/history", symbol=f"NSE:{sym}-EQ", resolution="15", date_format="1", range_from=td, range_to=td, cont_flag="1").get("candles", [])
-                sparks[sym] = [round(float(x[4]), 2) for x in c] if c else []
+                HW_SPARK_CACHE[(td, sym)] = {"ts": now_ts, "pts": [round(float(x[4]), 2) for x in c] if c else []}
             except Exception:
-                sparks[sym] = []
-        HW_CACHE[ckey] = {"ts": time.time(), "sparks": sparks}
+                if not sc:
+                    HW_SPARK_CACHE[(td, sym)] = {"ts": now_ts, "pts": []}
+
+    missing = [s for s in hw_list if s not in LIVE_OHLC or LIVE_OHLC[s][3] <= 0]
+    qmap = {}
+    if missing:
+        try:
+            qr = api("/data/quotes", symbols=",".join(f"NSE:{s}-EQ" for s in missing)).get("d", [])
+            qmap = {it["n"].replace("NSE:", "").replace("-EQ", ""): it.get("v", {}) for it in qr}
+        except Exception:
+            pass
 
     out = []
-    try:
-        q_syms = ",".join([f"NSE:{s}-EQ" for s in hw_list])
-        qr = api("/data/quotes", symbols=q_syms).get("d", [])
-        qmap = {it["n"].replace("NSE:", "").replace("-EQ", ""): it.get("v", {}) for it in qr}
-        for sym in hw_list:
+    for sym in hw_list:
+        if sym in LIVE_OHLC and LIVE_OHLC[sym][3] > 0:
+            op, _, _, lp, _, chp = LIVE_OHLC[sym]
+            chp = round(float(chp), 2)
+        else:
             v = qmap.get(sym, {})
             lp = float(v.get("lp", 0) or 0)
             op = float(v.get("open_price", lp) or lp)
             chp = round(float(v.get("chp", 0) or 0), 2)
-            op_chg = round(((lp - op) / max(op, 1)) * 100, 2) if op > 0 else 0.0
-            pts = list(sparks.get(sym, []))
-            if lp > 0:
-                if not pts:
-                    pts = [round(op, 2), round(lp, 2)]
-                else:
-                    pts.append(round(lp, 2))
-            out.append({"sym": sym, "chp": chp, "op_chg": op_chg, "pts": pts})
-    except Exception:
-        pass
+        op_chg = round(((lp - op) / max(op, 1)) * 100, 2) if op > 0 else 0.0
+        pts = list((HW_SPARK_CACHE.get((td, sym)) or {}).get("pts", []))
+        if lp > 0:
+            if not pts:
+                pts = [round(op, 2), round(lp, 2)]
+            else:
+                pts.append(round(lp, 2))
+        out.append({"sym": sym, "chp": chp, "op_chg": op_chg, "pts": pts})
     return out
 
 def record_trending_snapshot(u, exp, strikes_n, spot, cch, pch, pcr):
@@ -519,7 +574,7 @@ def record_trending_snapshot(u, exp, strikes_n, spot, cch, pch, pcr):
     diff = int(round(pch - cch))
     with TRENDING_LOCK:
         arr = TRENDING_OI["series"].setdefault(skey, [])
-        if arr and (ts_int - arr[-1]["ts"] < 150):
+        if arr and (ts_int - arr[-1]["ts"] < 145):
             arr[-1] = {
                 "ts": ts_int, "t": t_lbl, "spot": round(float(spot), 2),
                 "cch": int(round(cch)), "pch": int(round(pch)),
@@ -714,7 +769,7 @@ def detect_oi_turn(sym, spot, cw, pw, t_rows, heavy=None):
         "clues": []
     }
 
-def desk(u, exp, strikes_n=11, interval_min=5):
+def desk(u, exp, strikes_n=11, interval_min=5, include_heavy=True):
     sym = INDEX.get(u, f"NSE:{u}-EQ")
     req_half = max(6, (strikes_n // 2) + 2)
     d = api("/data/options-chain-v3", symbol=sym, strikecount=req_half, timestamp=exp)["data"]
@@ -756,7 +811,7 @@ def desk(u, exp, strikes_n=11, interval_min=5):
 
     snaps = record_trending_snapshot(u, exp, len(sel_ks), spot, cch, pch, total_pcr)
     t_rows = build_trending_rows(snaps, interval_min=interval_min, sym=u)
-    heavy = get_heavyweights(u)
+    heavy = get_heavyweights(u) if include_heavy else []
 
     ensure_ws([sym])
 
@@ -787,9 +842,9 @@ def desk(u, exp, strikes_n=11, interval_min=5):
     return payload
 
 def record_all_indices():
-    for idx_name in ("NIFTY", "BANKNIFTY", "FINNIFTY", "SENSEX"):
+    for idx_name in ("NIFTY", "BANKNIFTY"):
         try:
-            desk(idx_name, "", strikes_n=11, interval_min=5)
+            desk(idx_name, "", strikes_n=11, interval_min=3, include_heavy=False)
         except Exception:
             pass
 
@@ -1676,7 +1731,7 @@ def run_15m_trend(bars_15m):
 
 def get_15m_status(sym, live_ltp=None, force=False):
     cached = M15_CACHE.get(sym)
-    if force or not cached or (time.time() - cached["ts"] > 120):
+    if force or not cached or (time.time() - cached["ts"] > 300):
         try:
             bars = candles(f"NSE:{sym}-EQ", 7, res="15")
             tr, lbl, ph, pl = run_15m_trend(bars)
@@ -1803,8 +1858,12 @@ def get_live_eq_ltp(sym, fallback_ltp):
     if sym in LIVE_OHLC and LIVE_OHLC[sym][3] > 0:
         if ref <= 0 or (0.75 * ref <= LIVE_OHLC[sym][3] <= 1.25 * ref):
             ref = float(LIVE_OHLC[sym][3])
+    ensure_ws([fsym])
+    ws_lp = LIVE_TICKS.get(fsym)
+    if ws_lp and ws_lp > 0 and (ref <= 0 or (0.75 * ref <= ws_lp <= 1.25 * ref)):
+        return round(float(ws_lp), 2), True
     cached = LIVE_QUOTE_CACHE.get(sym)
-    if cached and (time.time() - cached["ts"] < 2.5):
+    if cached and (time.time() - cached["ts"] < 15.0):
         return cached["ltp"], True
     try:
         q = api("/data/quotes", symbols=fsym).get("d", [])
@@ -2206,44 +2265,135 @@ def ai_pulse_job(use_llm=True):
     finally:
         AI_PULSE["running"] = False
 
-# ---------- 8. MASTER AUTO-RECORDER (LIGHTWEIGHT & FAST) ----------
+# ---------- 8. MASTER AUTO-RECORDER (AUTO-PRELOAD ALL TABS + EXACT 3m/5m/6m CADENCE) ----------
+def preload_heavy_tabs(is_eod=False):
+    if PRELOAD_DONE["running"]:
+        return
+    PRELOAD_DONE["running"] = True
+    try:
+        if is_eod:
+            # Clear morning daily cache at 3:35 PM EOD so official closing candles load fresh
+            td = today()
+            for k in [k for k in list(DAILY_CACHE.keys()) if k[0] == td]:
+                DAILY_CACHE.pop(k, None)
+        lbl = "Auto EOD" if is_eod else "Auto Preload"
+        if not STRUCT["running"]:
+            STRUCT.update(running=True, msg=f"{lbl}: Mapping Weekly + 3H Structure (~90s)...")
+            structure_job()
+        if not REGIME["running"]:
+            REGIME.update(running=True, msg=f"{lbl}: Running GMM Regime & Squeeze ML...")
+            regime_squeeze_job()
+        if not REV["running"]:
+            REV.update(running=True, msg=f"{lbl}: Scanning 1D Reversal Radar...")
+            rev_scan_job(force_retrain=False, lock_eod=is_eod)
+        if not H1_SNIPER["running"]:
+            H1_SNIPER.update(running=True, msg=f"{lbl}: Scanning D/1H Swing Sniper...")
+            h1_sniper_job(force_retrain=False)
+        LAST_RUN["h1"] = time.time()
+        LAST_RUN["h3"] = time.time()
+        PRELOAD_DONE["date"] = today()
+    except Exception as e:
+        S["err"] = str(e)[:120]
+    finally:
+        PRELOAD_DONE["running"] = False
+
+def refresh_3h_only():
+    """Fast intraday 3H BOS/CHoCH refresh on top 30 Weekly-Zone stocks (~13s, skips 218 daily fetch)."""
+    if STRUCT["running"] or not STRUCT["rows"]:
+        return
+    STRUCT["running"] = True
+    try:
+        rows = list(STRUCT["rows"])
+        top_cands = [r for r in rows if (r["trend"] == "BULLISH" and r["zone"] == "DISCOUNT") or (r["trend"] == "BEARISH" and r["zone"] == "PREMIUM")][:30]
+        for idx_i, r in enumerate(top_cands):
+            s = r["sym"]
+            w = WEEKLY_MAP.get(s)
+            if not w:
+                continue
+            STRUCT["msg"] = f"Auto 3H Refresh: {idx_i+1}/{len(top_cands)} ({s})"
+            try:
+                days_back = min(90, max(25, int((time.time() - w["leg_start_ts"]) / 86400) + 10))
+                c3h = candles(f"NSE:{s}-EQ", days_back, res="180")
+                sub3h = [x for x in c3h if int(x[0]) >= w["leg_start_ts"] - 86400]
+                p3h, st3, h_t, h_evt = run_3h_pine(sub3h, w["w_dir"], w["w_bos"], use_close=True)
+                badge, aligned = compute_h3_badge(w["trend"], w["wave"], w["zone"], h_t, h_evt)
+                w["h3_badge"], w["h3_turn"] = badge, aligned
+                w["h3_pivots"], w["h3_st"], w["h3_ts"] = p3h, st3, time.time()
+                r["h3_badge"], r["h3_turn"] = badge, aligned
+            except Exception:
+                pass
+        rows.sort(key=lambda x: (
+            not x["h3_turn"],
+            x["wave"] != "PULLBACK",
+            x["zone"] != ("DISCOUNT" if x["trend"] == "BULLISH" else "PREMIUM"),
+            x["sym"]
+        ))
+        STRUCT["rows"] = rows
+        STRUCT["at"] = now().strftime("%H:%M IST")
+        turns_cnt = sum(1 for r in rows if r["h3_turn"])
+        STRUCT["msg"] = f"Done: {len(rows)} Weekly mapped • {turns_cnt} stocks 3H Aligned/Turn ({STRUCT['at']})"
+    except Exception:
+        pass
+    finally:
+        STRUCT["running"] = False
+
 def master_poller():
     while True:
         try:
             maybe_reset_trending_oi()
             t = now()
+            ts_now = time.time()
             hm = t.strftime("%H:%M")
             is_td = is_trading_day(t)
             live = is_td and "09:15" <= hm <= "15:35"
+            under_cap = (ts_now >= API_USAGE.get("limit_hit_until", 0)) and (API_USAGE.get("count", 0) < 4300)
 
-            if connected():
-                if live or (today(), "NIFTY", "", 11) not in DESK_CACHE:
+            if connected() and under_cap:
+                # 1. Option Desk: exact 3-min auto-record (NIFTY & BANKNIFTY)
+                if (live and ts_now - LAST_RUN["desk"] >= 175) or (today(), "NIFTY", "", 11) not in DESK_CACHE:
+                    LAST_RUN["desk"] = ts_now
                     record_all_indices()
-                if live or not S["rows"]:
+
+                # 2. Sector Matrix: exact 6-min auto-scan (218 stocks)
+                if (live and ts_now - LAST_RUN["sector"] >= 355) or not S["rows"]:
+                    LAST_RUN["sector"] = ts_now
                     scan_sectors()
-                if not AI_PULSE["running"] and (not AI_PULSE["text"] or (live and time.time() - AI_PULSE["ts"] >= 720)):
+
+                # 3. Market Pulse (Auto AI Brief): exact 5-min refresh (0 FYERS API calls)
+                if not AI_PULSE["running"] and (not AI_PULSE["text"] or (live and ts_now - LAST_RUN["pulse"] >= 295)):
+                    LAST_RUN["pulse"] = ts_now
                     AI_PULSE["running"] = True
-                    ai_pulse_job(use_llm=True)
-                if live and REV_MODEL["date"] == today() and not REV["running"]:
+                    threading.Thread(target=ai_pulse_job, args=(True,), daemon=True).start()
+
+                # 4. One-Time Daily Auto-Preload of ALL Heavy Tabs (Structure -> Regime -> Rev -> 1H Sniper)
+                # Runs in background thread so Option Desk/Pulse/Sectors stay instant!
+                if PRELOAD_DONE["date"] != today() and not PRELOAD_DONE["running"] and API_USAGE.get("count", 0) < 3800:
+                    threading.Thread(target=preload_heavy_tabs, args=(False,), daemon=True).start()
+
+                # 5. Reversal Radar: auto-refresh every 15 min during live market (reuses DAILY_CACHE)
+                if live and REV_MODEL["date"] == today() and not REV["running"] and ts_now - LAST_RUN["rev"] >= 895:
+                    LAST_RUN["rev"] = ts_now
                     REV["running"] = True
-                    rev_scan_job(force_retrain=False, lock_eod=False)
-                if is_td and hm >= "15:35" and EOD_DONE["date"] != today():
+                    threading.Thread(target=rev_scan_job, args=(False, False), daemon=True).start()
+
+                # 6. 1H Sniper: auto-refresh every 60 min during live market (after each new 1H bar)
+                if live and PRELOAD_DONE["date"] == today() and not H1_SNIPER["running"] and ts_now - LAST_RUN["h1"] >= 3595:
+                    LAST_RUN["h1"] = ts_now
+                    H1_SNIPER["running"] = True
+                    threading.Thread(target=h1_sniper_job, args=(False,), daemon=True).start()
+
+                # 7. Structure 3H Turn: auto-refresh every 3 hours during live market (no 218 daily re-fetch)
+                if live and PRELOAD_DONE["date"] == today() and not STRUCT["running"] and ts_now - LAST_RUN["h3"] >= 10795:
+                    LAST_RUN["h3"] = ts_now
+                    threading.Thread(target=refresh_3h_only, daemon=True).start()
+
+                # 8. 3:35 PM EOD Final Lock & Refresh (official closing candles)
+                if is_td and hm >= "15:35" and EOD_DONE["date"] != today() and not PRELOAD_DONE["running"] and API_USAGE.get("count", 0) < 3800:
                     EOD_DONE["date"] = today()
-                    if not STRUCT["running"]:
-                        STRUCT.update(running=True, msg="Auto EOD: Mapping Weekly + 3H Structure...")
-                        structure_job()
-                    if not REGIME["running"]:
-                        REGIME.update(running=True, msg="Auto EOD: Running GMM Regime & Squeeze Ensemble ML...")
-                        regime_squeeze_job()
-                    if not REV["running"]:
-                        REV.update(running=True, msg="Auto EOD: Locking 1D Reversal Signals...")
-                        rev_scan_job(force_retrain=False, lock_eod=True)
-                    if not H1_SNIPER["running"]:
-                        H1_SNIPER.update(running=True, msg="Auto EOD: Scanning D/1H Top-Bottom Swing Sniper...")
-                        h1_sniper_job(force_retrain=False)
+                    threading.Thread(target=preload_heavy_tabs, args=(True,), daemon=True).start()
         except Exception as e:
             S["err"] = str(e)[:120]
-        time.sleep(180)
+        time.sleep(60)
 
 # ---------- ROUTES ----------
 @app.route("/health")
@@ -2287,11 +2437,16 @@ def callback():
         cfg["token_date"] = today()
         save_config(cfg)
         def boot_init():
+            LAST_RUN["desk"] = time.time()
             record_all_indices()
+            LAST_RUN["sector"] = time.time()
             scan_sectors()
             if not AI_PULSE["running"]:
+                LAST_RUN["pulse"] = time.time()
                 AI_PULSE["running"] = True
                 ai_pulse_job(use_llm=True)
+            if PRELOAD_DONE["date"] != today() and not PRELOAD_DONE["running"]:
+                preload_heavy_tabs(is_eod=False)
         threading.Thread(target=boot_init, daemon=True).start()
         return redirect("/")
     return f"<h3>Fyers Token Error: {res}</h3><a href='/'>Go Back</a>"
@@ -2303,12 +2458,15 @@ def api_desk():
     u = request.args.get("u", "NIFTY").strip().upper()
     exp = request.args.get("exp", "")
     strikes_n = max(5, min(25, int(request.args.get("strikes", 11) or 11)))
-    interval_min = max(3, min(30, int(request.args.get("interval", 5) or 5)))
+    interval_min = max(3, min(30, int(request.args.get("interval", 3) or 3)))
     force = request.args.get("force") == "1"
     ckey = (today(), u, exp, strikes_n)
     cached = DESK_CACHE.get(ckey)
-    if not force and cached and time.time() - cached["ts"] < 120:
+    if not force and cached and time.time() - cached["ts"] < 165:
         d = dict(cached["data"])
+        if not d.get("heavy") and u in HEAVYWEIGHTS:
+            d["heavy"] = get_heavyweights(u)
+            cached["data"]["heavy"] = d["heavy"]
         skey = f"{u}|{exp or 'NEAR'}|{d.get('strikes_used', strikes_n)}"
         with TRENDING_LOCK:
             snaps = list(TRENDING_OI["series"].get(skey, []))
@@ -2316,18 +2474,22 @@ def api_desk():
         d["trending"] = t_rows
         d["interval"] = interval_min
         d["turn_alert"] = detect_oi_turn(u, d.get("spot"), d.get("cw"), d.get("pw"), t_rows, heavy=d.get("heavy"))
+        d["api_count"] = API_USAGE.get("count", 0)
         ensure_ws([d.get("spot_sym")])
         return jsonify(d)
     try:
-        data = desk(u, exp, strikes_n=strikes_n, interval_min=interval_min)
+        data = desk(u, exp, strikes_n=strikes_n, interval_min=interval_min, include_heavy=True)
+        data["api_count"] = API_USAGE.get("count", 0)
         if not AI_PULSE["text"] and not AI_PULSE["running"]:
             AI_PULSE["running"] = True
             threading.Thread(target=ai_pulse_job, args=(True,), daemon=True).start()
         return jsonify(data)
     except Exception as e:
         if cached:
-            return jsonify(cached["data"])
-        return jsonify(error=str(e)[:120])
+            d = dict(cached["data"])
+            d["api_count"] = API_USAGE.get("count", 0)
+            return jsonify(d)
+        return jsonify(error=str(e)[:160], api_count=API_USAGE.get("count", 0))
 
 @app.route("/api/desk_ticks")
 def api_desk_ticks():
@@ -2345,7 +2507,7 @@ def api_desk_ticks():
     ref_spot = float(d.get("spot") or 0)
     ws_spot = LIVE_TICKS.get(spot_sym)
     spot = ws_spot if (ws_spot and (ref_spot <= 0 or 0.85 * ref_spot <= ws_spot <= 1.15 * ref_spot)) else ref_spot
-    return jsonify(ok=True, ws=WS_STATE["connected"], spot=round(spot, 2) if spot else None, at=now().strftime("%H:%M:%S IST"))
+    return jsonify(ok=True, ws=WS_STATE["connected"], spot=round(spot, 2) if spot else None, api_count=API_USAGE.get("count", 0), at=now().strftime("%H:%M:%S IST"))
 
 @app.route("/api/ai_pulse", methods=["GET", "POST"])
 def api_ai_pulse():
@@ -2370,7 +2532,7 @@ def api_h1_sniper():
 def api_sectors():
     if request.args.get("now") == "1" and connected():
         threading.Thread(target=scan_sectors, daemon=True).start()
-    return jsonify(ok=connected(), sectors=S["sectors"], nifty=S["nifty"], at=S["at"], err=S["err"])
+    return jsonify(ok=connected(), sectors=S["sectors"], nifty=S["nifty"], at=S["at"], err=S["err"], api_count=API_USAGE.get("count", 0))
 
 @app.route("/api/regime", methods=["GET", "POST"])
 def api_regime():
@@ -2429,7 +2591,7 @@ HTML_PAGE = """<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>QuantFlow v9.2</title>
+<title>QuantFlow v9.5</title>
 <style>
   *{box-sizing:border-box;font-family:system-ui,-apple-system,sans-serif}
   body{margin:0;background:#f4f6f9;color:#111827}
@@ -2490,8 +2652,9 @@ HTML_PAGE = """<!DOCTYPE html>
 </head>
 <body>
 <header>
-  <div class="brand">Quant<span>Flow</span> v9.2</div>
+  <div class="brand">Quant<span>Flow</span> v9.5</div>
   <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
+    <span id="apiUsageBadge" class="badge" style="background:#334155;color:#e2e8f0" title="Today's FYERS REST API calls (Standard limit: 5,000/day)">API: 0/5k</span>
     <span class="badge {{ 'ok' if connected else 'off' }}">{{ 'FYERS LIVE' if connected else 'NOT CONNECTED' }}</span>
     {% if admin %}
       {% if has_lock %}
@@ -2675,10 +2838,17 @@ HTML_PAGE = """<!DOCTYPE html>
 </div>
 
 <script>
-let SECTORS = [], STRUCT_ROWS = [], SQUEEZE_ROWS = [], SQ_FILTER = 'ALL', DESK_SUB = 'trending', DESK_INTERVAL = 5, STRUCT_TREND = 'BULLISH', H3_TURN_ONLY = false, ACTIVE_TAB = 'desk';
+let SECTORS = [], STRUCT_ROWS = [], SQUEEZE_ROWS = [], SQ_FILTER = 'ALL', DESK_SUB = 'trending', DESK_INTERVAL = 3, STRUCT_TREND = 'BULLISH', H3_TURN_ONLY = false, ACTIVE_TAB = 'desk';
 let OPEN_STRUCT = null, STRUCT_LIVE_TIMER = null, STRUCT_SVG_META = null;
 
 const fmt = n => n == null ? '–' : Number(n).toLocaleString('en-IN');
+function updateApiBadge(cnt){
+  if(cnt == null) return;
+  const el = document.getElementById('apiUsageBadge');
+  if(!el) return;
+  el.innerText = `API: ${cnt}/5k`;
+  el.style.background = cnt >= 4500 ? '#dc2626' : (cnt >= 3500 ? '#d97706' : '#334155');
+}
 const fmtLakh = n => {
   if(n == null) return '–';
   const v = Number(n) / 100000;
@@ -2785,6 +2955,7 @@ async function fetchDesk(userExp, force){
   const r = await fetch(`/api/desk?u=${encodeURIComponent(u)}&exp=${encodeURIComponent(exp)}&strikes=${strikes}&interval=${DESK_INTERVAL}${force?'&force=1':''}`);
   if(r.status === 401){ location.href = '/login'; return; }
   const d = await r.json();
+  if(d.api_count != null) updateApiBadge(d.api_count);
   if(d.error){ document.getElementById('deskOut').innerText = d.error; return; }
   if(!userExp && d.expiries){
     expSel.innerHTML = '<option value="">Nearest Expiry</option>' + d.expiries.map(e => `<option value="${e.expiry}">${e.date}</option>`).join('');
@@ -2911,7 +3082,7 @@ async function fetchDesk(userExp, force){
 }
 
 async function pollDeskTicks(){
-  if(ACTIVE_TAB !== 'desk') return;
+  if(document.hidden || ACTIVE_TAB !== 'desk') return;
   const spotEl = document.getElementById('statSpot');
   if(!spotEl) return;
   const u = document.getElementById('deskSym').value.trim().toUpperCase() || 'NIFTY';
@@ -2921,6 +3092,7 @@ async function pollDeskTicks(){
     const r = await fetch(`/api/desk_ticks?u=${encodeURIComponent(u)}&exp=${encodeURIComponent(exp)}&strikes=${strikes}`);
     const d = await r.json();
     if(!d.ok) return;
+    if(d.api_count != null) updateApiBadge(d.api_count);
     if(d.spot != null) spotEl.innerText = fmt(d.spot);
     const wsEl = document.getElementById('wsBadge');
     if(wsEl){
@@ -2982,6 +3154,7 @@ async function fetchSectors(force){
   const r = await fetch('/api/sectors' + (force ? '?now=1' : ''));
   if(r.status === 401){ location.href = '/login'; return; }
   const d = await r.json();
+  if(d.api_count != null) updateApiBadge(d.api_count);
   SECTORS = d.sectors || [];
   document.getElementById('secMeta').innerText = d.ok
     ? `Nifty ${d.nifty>0?'+':''}${d.nifty}% • Updated ${d.at || '...'} • Click any sector to inspect stocks`
@@ -3247,7 +3420,7 @@ async function openStructDetail(sym){
   renderStructDetail(d);
   pollStruct();
   if(STRUCT_LIVE_TIMER) clearInterval(STRUCT_LIVE_TIMER);
-  STRUCT_LIVE_TIMER = setInterval(pollStructLive, 3000);
+  STRUCT_LIVE_TIMER = setInterval(pollStructLive, 5000);
 }
 
 function renderStructDetail(d){
@@ -3293,7 +3466,7 @@ function updateStructCmpInPlace(d){
 }
 
 async function pollStructLive(){
-  if(ACTIVE_TAB !== 'struct' || !OPEN_STRUCT) return;
+  if(document.hidden || ACTIVE_TAB !== 'struct' || !OPEN_STRUCT) return;
   const card = document.getElementById('structChartCard');
   if(!card || card.style.display === 'none') return;
   try{
@@ -3364,12 +3537,20 @@ function drawStructureSVG(d){
     </svg>`;
 }
 
-// Boot on Option Desk
+// Boot on Option Desk + Full Auto-Refresh Across All Tabs
 fetchDesk(false, false);
 pollAiPulse();
-setInterval(() => { if(ACTIVE_TAB === 'desk') fetchDesk(false, false); }, 60000);
-setInterval(() => { if(ACTIVE_TAB === 'desk') pollAiPulse(); }, 120000);
-setInterval(pollDeskTicks, 2000);
+setInterval(() => { if(!document.hidden && ACTIVE_TAB === 'desk') fetchDesk(false, false); }, 90000);
+setInterval(() => { if(!document.hidden && ACTIVE_TAB === 'desk') pollAiPulse(); }, 150000);
+setInterval(pollDeskTicks, 3000);
+setInterval(() => {
+  if(document.hidden) return;
+  if(ACTIVE_TAB === 'sector') fetchSectors(false);
+  else if(ACTIVE_TAB === 'h1') pollH1();
+  else if(ACTIVE_TAB === 'rev') pollRev();
+  else if(ACTIVE_TAB === 'regime') pollRegime();
+  else if(ACTIVE_TAB === 'struct') pollStruct();
+}, 180000);
 </script>
 </body>
 </html>"""
