@@ -114,7 +114,7 @@ WEEKLY_MAP = {}
 M15_CACHE = {}
 DESK_CACHE = {}
 HW_SPARK_CACHE = {}
-API_USAGE = {'date': '', 'count': 0, 'limit_hit_until': 0.0}
+API_USAGE = {'date': '', 'count': 0, 'limit_hit_until': 0.0, 'last_err': ''}
 API_USAGE_LOCK = threading.Lock()
 TRENDING_OI = {"session_date": "", "series": {}}
 TRENDING_LOCK = threading.Lock()
@@ -122,6 +122,9 @@ EOD_DONE = {"date": ""}
 PRELOAD_DONE = {"date": "", "running": False}
 LAST_RUN = {"desk": 0.0, "sector": 0.0, "pulse": 0.0, "rev": 0.0, "h1": 0.0, "h3": 0.0}
 LOCK, LAST = threading.Lock(), [0.0]
+HEAVY_SCAN_LOCK = threading.Lock()
+POLLER_LOCK = threading.Lock()
+POLLER_STARTED = [False]
 
 # ---------- WEBSOCKET LIVE TICK ENGINE (SPOT ONLY, LITEMODE=FALSE) ----------
 LIVE_TICKS = {}
@@ -180,6 +183,7 @@ def is_admin():
 
 @app.before_request
 def require_access():
+    ensure_poller_running()
     if not APP_PASSWORD:
         return
     if request.path in ("/health", "/login", "/logout", "/callback"):
@@ -193,6 +197,46 @@ def require_access():
     if request.path.startswith("/api/") or request.path in ("/pro/data", "/o930/data"):
         return jsonify(error="Dashboard is currently private."), 401
     return redirect("/login")
+
+
+@app.after_request
+def patch_o930_safety(resp):
+    try:
+        if request.path == "/o930" and resp.content_type and "text/html" in resp.content_type:
+            body = resp.get_data(as_text=True)
+            guard_js = """
+<script>
+(function(){
+  const _origRun = window.run;
+  if(typeof _origRun === 'function'){
+    window.run = async function(j){
+      if(j === 'train'){
+        const loaded = (document.getElementById('modTag') && /Loaded/i.test(document.getElementById('modTag').textContent || ''));
+        const msg = loaded
+          ? '9:30 Model is ALREADY loaded! Retraining uses ~880 FYERS API calls (~6-7 min). Still retrain?'
+          : 'Start 9:30 Radar Model Training? Uses ~880 FYERS API calls (~6-7 min). Best run after 3:35 PM or with fresh quota.';
+        if(!confirm(msg)) return;
+      }
+      return _origRun(j);
+    };
+  }
+})();
+</script></body>"""
+            if "</body>" in body and "_origRun" not in body:
+                body = body.replace("Home (v9.5)", "Home (v9.7)").replace("</body>", guard_js, 1)
+                resp.set_data(body)
+        elif request.path == "/o930/data" and resp.content_type and "application/json" in resp.content_type:
+            raw = resp.get_data(as_text=True)
+            d = json.loads(raw)
+            rem = int(max(0, API_USAGE.get("limit_hit_until", 0) - time.time()))
+            if rem > 0 and API_USAGE.get("count", 0) < 3600 and "Need ~900 API calls" in str(d.get("msg", "")):
+                mins = max(1, (rem + 59) // 60)
+                err_txt = API_USAGE.get("last_err") or "FYERS quota/rate pause"
+                d["msg"] = f"FYERS cooldown active ({mins}m left • {err_txt}). Wait or click Fyers Login to clear."
+                resp.set_data(json.dumps(d))
+    except Exception:
+        pass
+    return resp
 
 LOGIN_PAGE = """<!DOCTYPE html>
 <html lang="en">
@@ -290,18 +334,31 @@ def load_api_usage():
         except Exception:
             pass
 
-def bump_api_usage(limit_hit=False):
+def bump_api_usage(limit_hit=False, err_msg=""):
     td = today()
     with API_USAGE_LOCK:
         if API_USAGE["date"] != td:
             API_USAGE["date"] = td
             API_USAGE["count"] = 0
             API_USAGE["limit_hit_until"] = 0.0
+            API_USAGE["last_err"] = ""
         API_USAGE["count"] += 1
         if limit_hit:
-            API_USAGE["limit_hit_until"] = time.time() + 1800
+            API_USAGE["limit_hit_until"] = time.time() + 900
+            if err_msg:
+                API_USAGE["last_err"] = err_msg[:120]
+        elif not err_msg:
+            API_USAGE["last_err"] = ""
         if limit_hit or API_USAGE["count"] % 5 == 0:
             atomic_json_write(API_USAGE_FILE, {"date": API_USAGE["date"], "count": API_USAGE["count"]})
+
+def api_status_meta():
+    rem = int(max(0, API_USAGE.get("limit_hit_until", 0) - time.time()))
+    return {
+        "api_count": API_USAGE.get("count", 0),
+        "api_cooldown_min": ((rem + 59) // 60) if rem > 0 else 0,
+        "api_err": API_USAGE.get("last_err", "") if rem > 0 else ""
+    }
 
 load_api_usage()
 
@@ -392,31 +449,49 @@ def get_redirect_uri():
     return f"{scheme}://{host}/callback"
 
 def api(path, **params):
-    if time.time() < API_USAGE.get("limit_hit_until", 0):
-        raise Exception("FYERS daily 5,000 API limit reached — paused to protect quota (resets next morning).")
+    rem = int(API_USAGE.get("limit_hit_until", 0) - time.time())
+    if rem > 0:
+        mins = max(1, (rem + 59) // 60)
+        reason = API_USAGE.get("last_err") or "FYERS daily quota pause"
+        raise Exception(f"FYERS paused ({mins}m left): {reason}")
     cfg = load_config()
     hdrs = {"Authorization": f"{cfg['app_id']}:{cfg['access_token']}", "User-Agent": UA}
-    for attempt in range(2):
+    for attempt in range(3):
         with LOCK:
-            time.sleep(max(0, 0.42 - (time.time() - LAST[0])))
+            time.sleep(max(0, 0.62 - (time.time() - LAST[0])))
             LAST[0] = time.time()
         resp = requests.get(BASE + path, params=params, timeout=14, headers=hdrs)
-        if resp.status_code == 429 and attempt == 0:
-            time.sleep(2.0)
+        if resp.status_code == 429 and attempt < 2:
+            time.sleep(3.0 * (attempt + 1))
             continue
-        r = resp.json()
+        try:
+            r = resp.json()
+        except Exception:
+            if attempt < 2:
+                time.sleep(2.0)
+                continue
+            raise Exception(f"FYERS HTTP {resp.status_code}")
         if r.get("s") != "ok":
             msg = str(r.get("message") or r)[:160]
             low = msg.lower()
-            if ("rate limit" in low or "too many" in low) and attempt == 0:
-                time.sleep(2.0)
+            is_daily_cap = (
+                ("5,000" in msg) or ("5000" in msg)
+                or ("requests/day" in low) or ("daily limit" in low)
+                or ("day limit" in low) or ("per day" in low)
+            )
+            is_rate = (
+                ("rate limit" in low) or ("too many" in low)
+                or ("per minute" in low) or ("per second" in low)
+                or ("plan limit" in low and not is_daily_cap)
+            )
+            if is_rate and attempt < 2:
+                time.sleep(3.5 * (attempt + 1))
                 continue
-            hit_cap = ("5,000" in msg) or ("5000" in msg) or ("plan limit" in low) or ("requests/day" in low)
-            bump_api_usage(limit_hit=hit_cap)
+            bump_api_usage(limit_hit=is_daily_cap, err_msg=msg)
             raise Exception(msg)
         bump_api_usage(limit_hit=False)
         return r
-    raise Exception("FYERS rate limit retry exhausted")
+    raise Exception("FYERS per-minute rate limit busy — wait 30s and retry.")
 
 def fno():
     if S["fno_date"] != today() or not S["fno"]:
@@ -479,6 +554,12 @@ def fut_oi(s):
 
 # ---------- 1. LIGHTWEIGHT SECTOR MATRIX & MARKET QUOTE SCAN ----------
 def scan_sectors():
+    try:
+        _scan_sectors_inner()
+    except Exception as e:
+        S["err"] = str(e)[:140]
+
+def _scan_sectors_inner():
     syms = sorted(fno())
     names = ["NSE:NIFTY50-INDEX"] + [f"NSE:{s}-EQ" for s in syms]
     q = {}
@@ -586,8 +667,11 @@ def record_trending_snapshot(u, exp, strikes_n, spot, cch, pch, pcr):
     t_lbl = t.strftime("%I:%M %p").lstrip("0").lower()
     skey = f"{u}|{exp or 'NEAR'}|{strikes_n}"
     diff = int(round(pch - cch))
+    hm = t.strftime("%H:%M")
     with TRENDING_LOCK:
         arr = TRENDING_OI["series"].setdefault(skey, [])
+        if is_trading_day(t) and hm >= "09:15" and (cch != 0 or pch != 0):
+            arr[:] = [x for x in arr if not (x.get("cch") == 0 and x.get("pch") == 0)]
         if arr and (ts_int - arr[-1]["ts"] < 145):
             arr[-1] = {
                 "ts": ts_int, "t": t_lbl, "spot": round(float(spot), 2),
@@ -1594,7 +1678,8 @@ def apex_features_from_bars(sym, bars, cs_maps, with_labels=True):
         if with_labels:
             max_k = min(5, len(cl) - 1 - i)
             if max_k >= 5:
-                b_tgt, b_sl = cl[i] + 1.8 * atr, cl[i] - 0.8 * atr
+                # Realistic 1–5D Daily Swing Barrier: +2.0x ATR Target vs -1.2x ATR SL (1:1.67 RR, avoids 1-day noise wicks)
+                b_tgt, b_sl = cl[i] + 2.0 * atr, cl[i] - 1.2 * atr
                 yb, bdays = 0, 5
                 for k in range(1, 6):
                     if l[i + k] <= b_sl:
@@ -1602,7 +1687,7 @@ def apex_features_from_bars(sym, bars, cs_maps, with_labels=True):
                     if h[i + k] >= b_tgt:
                         yb, bdays = 1, k; break
 
-                s_tgt, s_sl = cl[i] - 1.8 * atr, cl[i] + 0.8 * atr
+                s_tgt, s_sl = cl[i] - 2.0 * atr, cl[i] + 1.2 * atr
                 ys, sdays = 0, 5
                 for k in range(1, 6):
                     if h[i + k] >= s_sl:
@@ -1741,15 +1826,16 @@ def _fit_calibrated_ensemble(by_day_rows, all_days, side_name):
 
     if hits:
         hr = float(np.mean(hits))
-        ev = hr * 2.25 - (1.0 - hr) * 1.0
-        wins_r = sum(hits) * 2.25
+        rr = 2.0 / 1.2
+        ev = hr * rr - (1.0 - hr) * 1.0
+        wins_r = sum(hits) * rr
         loss_r = max(len(hits) - sum(hits), 1) * 1.0
         pf = wins_r / loss_r
         avg_d = float(np.mean(ds))
-        active_edge = (ev >= 0.15)
+        active_edge = (ev >= 0.10)
         badge = "✅ ACTIVE EDGE" if active_edge else "⚠️ WEAK EDGE"
         hr_txt = (
-            f"40D Purged 1–5D Backtest (1:2.25): {100*hr:.0f}% Hit ({len(hits)} setups) • "
+            f"40D Purged 1–5D Backtest (1:1.67): {100*hr:.0f}% Hit ({len(hits)} setups) • "
             f"EV: {ev:+.2f}R • PF: {pf:.2f} • Avg {avg_d:.1f}D • {badge}"
         )
     else:
@@ -1933,7 +2019,10 @@ def train_reversal_model():
     if len(all_days) < 85:
         raise Exception(f"Not enough historical days ({len(all_days)}) for Purged M+W+D Training")
 
-    REV["msg"] = "Training Dual-Head Calibrated 3-Model Ensemble (1–5D 1:2.25 + 1–3D Fast Ignition)..."
+    if len(daily_by_sym) < 120:
+        raise Exception(f"Only {len(daily_by_sym)} stocks loaded (FYERS pause/incomplete cache) — will auto-retry when full cache ready.")
+
+    REV["msg"] = "Training Dual-Head Calibrated 3-Model Ensemble (1–5D 1:1.67 + 1–3D Fast Ignition)..."
     b_fn, bf_fn, b_hr, b_edge = _fit_calibrated_ensemble(by_day_bull, all_days, "BULL")
     s_fn, sf_fn, s_hr, s_edge = _fit_calibrated_ensemble(by_day_bear, all_days, "BEAR")
 
@@ -2005,13 +2094,14 @@ def rev_scan_job(force_retrain=False, lock_eod=False):
             if meta["bear_gate"]:
                 Xs_list.append(f); ms_list.append((s, meta))
 
+        rr_mult = 2.0 / 1.2
         if Xb_list and REV_MODEL["bull_fn"] is not None:
             Xb = np.array(Xb_list, float)
             pb = REV_MODEL["bull_fn"](Xb)
             pbf = REV_MODEL["bull_fast_fn"](Xb) if REV_MODEL["bull_fast_fn"] else np.full(len(Xb), 0.35)
             for i, (s, m) in enumerate(mb_list):
                 pr, pr_f = float(pb[i]), float(pbf[i])
-                if pr >= 0.30:
+                if pr >= 0.22:
                     tags = []
                     if m["bull_sw20"]: tags.append("10/20D Sweep")
                     elif m["bull_sw"]: tags.append("5D Sweep")
@@ -2020,14 +2110,14 @@ def rev_scan_job(force_retrain=False, lock_eod=False):
                     if m["nr5"] or m["comp"] <= 0.78: tags.append("Coil")
                     if m["rs_sec1"] >= 0.5: tags.append(f"Sec α +{m['rs_sec1']:.1f}%")
                     if m["mw_bull"]: tags.append("M+W Discount")
-                    sl_dist = max(0.8 * m["atr"], min(1.3 * m["atr"], (m["close"] - m["low"]) + 0.15 * m["atr"]))
+                    sl_dist = max(1.0 * m["atr"], min(1.5 * m["atr"], (m["close"] - m["low"]) + 0.15 * m["atr"]))
                     bull_cands.append({
                         "sym": s, "sector": SECTOR.get(s, "OTHER"),
                         "prob": round(pr * 100, 1), "fast_prob": round(pr_f * 100, 1),
-                        "ev": round(pr * 2.25 - (1.0 - pr), 2),
+                        "ev": round(pr * rr_mult - (1.0 - pr), 2),
                         "m_tag": m["m_tag"], "w_tag": m["w_tag"], "mw_aligned": m["mw_bull"],
                         "sig_date": m["sig_date"], "ltp": m["close"], "chg": m["chg"],
-                        "tgt": round(m["close"] + 1.8 * m["atr"], 2),
+                        "tgt": round(m["close"] + 2.0 * m["atr"], 2),
                         "sl": round(m["close"] - sl_dist, 2),
                         "rvol": m["rvol"], "clv": m["clv"], "er5": m["er5"],
                         "tags": ", ".join(tags) or "Bottom Reclaim",
@@ -2040,7 +2130,7 @@ def rev_scan_job(force_retrain=False, lock_eod=False):
             psf = REV_MODEL["bear_fast_fn"](Xs) if REV_MODEL["bear_fast_fn"] else np.full(len(Xs), 0.35)
             for i, (s, m) in enumerate(ms_list):
                 pr, pr_f = float(ps[i]), float(psf[i])
-                if pr >= 0.30:
+                if pr >= 0.22:
                     tags = []
                     if m["bear_sw20"]: tags.append("10/20D Sweep")
                     elif m["bear_sw"]: tags.append("5D Sweep")
@@ -2049,14 +2139,14 @@ def rev_scan_job(force_retrain=False, lock_eod=False):
                     if m["nr5"] or m["comp"] <= 0.78: tags.append("Coil")
                     if m["rs_sec1"] <= -0.5: tags.append(f"Sec α {m['rs_sec1']:.1f}%")
                     if m["mw_bear"]: tags.append("M+W Premium")
-                    sl_dist = max(0.8 * m["atr"], min(1.3 * m["atr"], (m["high"] - m["close"]) + 0.15 * m["atr"]))
+                    sl_dist = max(1.0 * m["atr"], min(1.5 * m["atr"], (m["high"] - m["close"]) + 0.15 * m["atr"]))
                     bear_cands.append({
                         "sym": s, "sector": SECTOR.get(s, "OTHER"),
                         "prob": round(pr * 100, 1), "fast_prob": round(pr_f * 100, 1),
-                        "ev": round(pr * 2.25 - (1.0 - pr), 2),
+                        "ev": round(pr * rr_mult - (1.0 - pr), 2),
                         "m_tag": m["m_tag"], "w_tag": m["w_tag"], "mw_aligned": m["mw_bear"],
                         "sig_date": m["sig_date"], "ltp": m["close"], "chg": m["chg"],
-                        "tgt": round(m["close"] - 1.8 * m["atr"], 2),
+                        "tgt": round(m["close"] - 2.0 * m["atr"], 2),
                         "sl": round(m["close"] + sl_dist, 2),
                         "rvol": m["rvol"], "clv": m["clv"], "er5": m["er5"],
                         "tags": ", ".join(tags) or "Top Rejection",
@@ -2888,27 +2978,31 @@ def preload_heavy_tabs(is_eod=False):
         return
     PRELOAD_DONE["running"] = True
     try:
-        prune_old_caches()
-        if is_eod:
-            td = today()
-            for k in [k for k in list(DAILY_CACHE.keys()) if k[0] == td]:
-                DAILY_CACHE.pop(k, None)
-        lbl = "Auto EOD" if is_eod else "Auto Preload"
-        if not STRUCT["running"]:
-            STRUCT.update(running=True, msg=f"{lbl}: Mapping Weekly + 3H Structure (~90s)...")
-            structure_job()
-        if not REGIME["running"]:
-            REGIME.update(running=True, msg=f"{lbl}: Running GMM Regime & Squeeze ML...")
-            regime_squeeze_job()
-        if not REV["running"]:
-            REV.update(running=True, msg=f"{lbl}: Training APEX M+W+D Reversal + 3-Layer OI Engine...")
-            rev_scan_job(force_retrain=False, lock_eod=is_eod)
-        if not H1_SNIPER["running"]:
-            H1_SNIPER.update(running=True, msg=f"{lbl}: Scanning D/1H Swing Sniper...")
-            h1_sniper_job(force_retrain=False)
-        LAST_RUN["h1"] = time.time()
-        LAST_RUN["h3"] = time.time()
-        PRELOAD_DONE["date"] = today()
+        with HEAVY_SCAN_LOCK:
+            prune_old_caches()
+            if is_eod:
+                td = today()
+                for k in [k for k in list(DAILY_CACHE.keys()) if k[0] == td]:
+                    DAILY_CACHE.pop(k, None)
+            lbl = "Auto EOD" if is_eod else "Auto Preload"
+            if not STRUCT["running"]:
+                STRUCT.update(running=True, msg=f"{lbl}: Mapping Weekly + 3H Structure (~90s)...")
+                structure_job()
+            if len(STRUCT.get("rows") or []) < 50:
+                S["err"] = "Preload paused (incomplete data) — will auto-retry once FYERS is free."
+                return
+            if not REGIME["running"]:
+                REGIME.update(running=True, msg=f"{lbl}: Running GMM Regime & Squeeze ML...")
+                regime_squeeze_job()
+            if not REV["running"]:
+                REV.update(running=True, msg=f"{lbl}: Training APEX M+W+D Reversal + 3-Layer OI Engine...")
+                rev_scan_job(force_retrain=False, lock_eod=is_eod)
+            if not H1_SNIPER["running"]:
+                H1_SNIPER.update(running=True, msg=f"{lbl}: Scanning D/1H Swing Sniper...")
+                h1_sniper_job(force_retrain=False)
+            LAST_RUN["h1"] = time.time()
+            LAST_RUN["h3"] = time.time()
+            PRELOAD_DONE["date"] = today()
     except Exception as e:
         S["err"] = str(e)[:120]
     finally:
@@ -2996,11 +3090,20 @@ def master_poller():
                     threading.Thread(target=preload_heavy_tabs, args=(True,), daemon=True).start()
         except Exception as e:
             S["err"] = str(e)[:120]
-        time.sleep(60)
+        time.sleep(30)
+
+def ensure_poller_running():
+    if POLLER_STARTED[0]:
+        return
+    with POLLER_LOCK:
+        if not POLLER_STARTED[0]:
+            POLLER_STARTED[0] = True
+            threading.Thread(target=master_poller, daemon=True).start()
 
 # ---------- ROUTES ----------
 @app.route("/health")
 def health():
+    ensure_poller_running()
     return "ok"
 
 @app.route("/")
@@ -3039,6 +3142,10 @@ def callback():
         cfg["access_token"] = res["access_token"]
         cfg["token_date"] = today()
         save_config(cfg)
+        with API_USAGE_LOCK:
+            API_USAGE["limit_hit_until"] = 0.0
+            API_USAGE["last_err"] = ""
+        ensure_poller_running()
         def boot_init():
             LAST_RUN["desk"] = time.time()
             record_all_indices()
@@ -3077,12 +3184,12 @@ def api_desk():
         d["trending"] = t_rows
         d["interval"] = interval_min
         d["turn_alert"] = detect_oi_turn(u, d.get("spot"), d.get("cw"), d.get("pw"), t_rows, heavy=d.get("heavy"))
-        d["api_count"] = API_USAGE.get("count", 0)
+        d.update(api_status_meta())
         ensure_ws([d.get("spot_sym")])
         return jsonify(d)
     try:
         data = desk(u, exp, strikes_n=strikes_n, interval_min=interval_min, include_heavy=True)
-        data["api_count"] = API_USAGE.get("count", 0)
+        data.update(api_status_meta())
         if not AI_PULSE["text"] and not AI_PULSE["running"]:
             AI_PULSE["running"] = True
             threading.Thread(target=ai_pulse_job, args=(True,), daemon=True).start()
@@ -3090,9 +3197,9 @@ def api_desk():
     except Exception as e:
         if cached:
             d = dict(cached["data"])
-            d["api_count"] = API_USAGE.get("count", 0)
+            d.update(api_status_meta())
             return jsonify(d)
-        return jsonify(error=str(e)[:160], api_count=API_USAGE.get("count", 0))
+        return jsonify(error=str(e)[:160], **api_status_meta())
 
 @app.route("/api/desk_ticks")
 def api_desk_ticks():
@@ -3110,7 +3217,7 @@ def api_desk_ticks():
     ref_spot = float(d.get("spot") or 0)
     ws_spot = LIVE_TICKS.get(spot_sym)
     spot = ws_spot if (ws_spot and (ref_spot <= 0 or 0.85 * ref_spot <= ws_spot <= 1.15 * ref_spot)) else ref_spot
-    return jsonify(ok=True, ws=WS_STATE["connected"], spot=round(spot, 2) if spot else None, api_count=API_USAGE.get("count", 0), at=now().strftime("%H:%M:%S IST"))
+    return jsonify(ok=True, ws=WS_STATE["connected"], spot=round(spot, 2) if spot else None, at=now().strftime("%H:%M:%S IST"), **api_status_meta())
 
 @app.route("/api/ai_pulse", methods=["GET", "POST"])
 def api_ai_pulse():
@@ -3123,36 +3230,46 @@ def api_ai_pulse():
         threading.Thread(target=ai_pulse_job, args=(True,), daemon=True).start()
     return jsonify(AI_PULSE)
 
+def _run_serialized(fn, *args):
+    with HEAVY_SCAN_LOCK:
+        fn(*args)
+
 @app.route("/api/h1_sniper", methods=["GET", "POST"])
 def api_h1_sniper():
     if request.method == "POST" and connected() and not H1_SNIPER["running"]:
         retrain = request.args.get("retrain") == "1"
-        H1_SNIPER.update(running=True, msg="Starting D / 1H Top-Bottom Swing Sniper + Meta-ML...")
-        threading.Thread(target=h1_sniper_job, args=(retrain,), daemon=True).start()
-    return jsonify(H1_SNIPER)
+        H1_SNIPER.update(running=True, msg="Queued/Starting D / 1H Top-Bottom Swing Sniper + Meta-ML...")
+        threading.Thread(target=_run_serialized, args=(h1_sniper_job, retrain), daemon=True).start()
+    out = dict(H1_SNIPER)
+    out.update(api_status_meta())
+    return jsonify(out)
 
 @app.route("/api/regime", methods=["GET", "POST"])
 def api_regime():
     if request.method == "POST" and connected() and not REGIME["running"]:
-        REGIME.update(running=True, msg="Starting GMM Regime + 3-Model Squeeze Ensemble ML...")
-        threading.Thread(target=regime_squeeze_job, daemon=True).start()
-    return jsonify(REGIME)
+        REGIME.update(running=True, msg="Queued/Starting GMM Regime + 3-Model Squeeze Ensemble ML...")
+        threading.Thread(target=_run_serialized, args=(regime_squeeze_job,), daemon=True).start()
+    out = dict(REGIME)
+    out.update(api_status_meta())
+    return jsonify(out)
 
 @app.route("/api/sectors")
 def api_sectors():
     if request.args.get("now") == "1" and connected():
         threading.Thread(target=scan_sectors, daemon=True).start()
-    return jsonify(ok=connected(), sectors=S["sectors"], nifty=S["nifty"], at=S["at"], err=S["err"], api_count=API_USAGE.get("count", 0))
+    out = dict(ok=connected(), sectors=S["sectors"], nifty=S["nifty"], at=S["at"], err=S["err"])
+    out.update(api_status_meta())
+    return jsonify(out)
 
 @app.route("/api/reversals", methods=["GET", "POST"])
 def api_reversals():
     if request.method == "POST" and connected() and not REV["running"]:
         retrain = request.args.get("retrain") == "1"
-        REV.update(running=True, msg="Starting APEX M+W+D Reversal + 3-Layer OI Buildup Scan...")
-        threading.Thread(target=rev_scan_job, args=(retrain, False), daemon=True).start()
+        REV.update(running=True, msg="Queued/Starting APEX M+W+D Reversal + 3-Layer OI Buildup Scan...")
+        threading.Thread(target=_run_serialized, args=(rev_scan_job, retrain, False), daemon=True).start()
     out = dict(REV)
     out["has_monthly_file"] = os.path.exists(MONTHLY_MAP_FILE)
-    out["api_count"] = API_USAGE.get("count", 0)
+    out.update(api_status_meta())
     return jsonify(out)
 
 @app.route("/api/reversals/build_monthly", methods=["POST"])
@@ -3206,13 +3323,13 @@ def api_structure_live():
         at=now().strftime("%H:%M:%S IST")
     )
 
-threading.Thread(target=master_poller, daemon=True).start()
+ensure_poller_running()
 
 HTML_PAGE = """<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>QuantFlow v9.6</title>
+<title>QuantFlow v9.7</title>
 <style>
   *{box-sizing:border-box;font-family:system-ui,-apple-system,sans-serif}
   body{margin:0;background:#f4f6f9;color:#111827}
@@ -3273,7 +3390,7 @@ HTML_PAGE = """<!DOCTYPE html>
 </head>
 <body>
 <header>
-  <div class="brand">Quant<span>Flow</span> v9.6</div>
+  <div class="brand">Quant<span>Flow</span> v9.7</div>
   <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
     <span id="apiUsageBadge" class="badge" style="background:#334155;color:#e2e8f0" title="Today's FYERS REST API calls (Standard limit: 5,000/day)">API: 0/5k</span>
     <span class="badge {{ 'ok' if connected else 'off' }}">{{ 'FYERS LIVE' if connected else 'NOT CONNECTED' }}</span>
@@ -3383,7 +3500,7 @@ HTML_PAGE = """<!DOCTYPE html>
         <button class="btn" style="background:#0284c7;color:#fff;margin-left:auto" onclick="runRev(false)">&#9889; Scan M+W+D + OI</button>
         <button class="btn" style="background:#7c3aed;color:#fff" onclick="runRev(true)">&#129504; Retrain ML</button>
       </div>
-      <div id="revMsg" style="font-size:12px;color:#0284c7;font-weight:700;margin-bottom:6px">1–5D Option Swing Engine (Pure 1:2.25 Fast Barrier + 1–3D Impulse + Futures &amp; Option Chain OI Buildup). Golden entry: 3:10–3:25 PM IST.</div>
+      <div id="revMsg" style="font-size:12px;color:#0284c7;font-weight:700;margin-bottom:6px">1–5D Option Swing Engine (Pure 1:1.67 Swing Barrier (2.0x / 1.2x ATR) + 1–3D Impulse + Futures &amp; Option Chain OI Buildup). Golden entry: 3:10–3:25 PM IST.</div>
       <div class="controls" style="margin-bottom:0">
         <button class="btn rev-fbtn active" data-f="ALL" onclick="setRevFilter('ALL')">All Picks</button>
         <button class="btn turn rev-fbtn" data-f="APEX" onclick="setRevFilter('APEX')">🔥 A+ APEX Only</button>
@@ -3475,12 +3592,19 @@ let SECTORS = [], STRUCT_ROWS = [], SQUEEZE_ROWS = [], SQ_FILTER = 'ALL', REV_DA
 let OPEN_STRUCT = null, STRUCT_LIVE_TIMER = null, STRUCT_SVG_META = null;
 
 const fmt = n => n == null ? '–' : Number(n).toLocaleString('en-IN');
-function updateApiBadge(cnt){
+function updateApiBadge(cnt, coolMin, errTxt){
   if(cnt == null) return;
   const el = document.getElementById('apiUsageBadge');
   if(!el) return;
-  el.innerText = `API: ${cnt}/5k`;
-  el.style.background = cnt >= 4500 ? '#dc2626' : (cnt >= 3500 ? '#d97706' : '#334155');
+  if(coolMin && coolMin > 0){
+    el.innerText = `API: ${cnt}/5k (⏸ ${coolMin}m)`;
+    el.style.background = '#dc2626';
+    el.title = errTxt || 'FYERS cooldown active — click Fyers Login to clear or wait.';
+  } else {
+    el.innerText = `API: ${cnt}/5k`;
+    el.style.background = cnt >= 4500 ? '#dc2626' : (cnt >= 3500 ? '#d97706' : '#334155');
+    el.title = "Today's FYERS REST API calls (Standard limit: 5,000/day)";
+  }
 }
 const fmtLakh = n => {
   if(n == null) return '–';
@@ -3588,7 +3712,7 @@ async function fetchDesk(userExp, force){
   const r = await fetch(`/api/desk?u=${encodeURIComponent(u)}&exp=${encodeURIComponent(exp)}&strikes=${strikes}&interval=${DESK_INTERVAL}${force?'&force=1':''}`);
   if(r.status === 401){ location.href = '/login'; return; }
   const d = await r.json();
-  if(d.api_count != null) updateApiBadge(d.api_count);
+  if(d.api_count != null) updateApiBadge(d.api_count, d.api_cooldown_min, d.api_err);
   if(d.error){ document.getElementById('deskOut').innerText = d.error; return; }
   if(!userExp && d.expiries){
     expSel.innerHTML = '<option value="">Nearest Expiry</option>' + d.expiries.map(e => `<option value="${e.expiry}">${e.date}</option>`).join('');
@@ -3725,7 +3849,7 @@ async function pollDeskTicks(){
     const r = await fetch(`/api/desk_ticks?u=${encodeURIComponent(u)}&exp=${encodeURIComponent(exp)}&strikes=${strikes}`);
     const d = await r.json();
     if(!d.ok) return;
-    if(d.api_count != null) updateApiBadge(d.api_count);
+    if(d.api_count != null) updateApiBadge(d.api_count, d.api_cooldown_min, d.api_err);
     if(d.spot != null) spotEl.innerText = fmt(d.spot);
     const wsEl = document.getElementById('wsBadge');
     if(wsEl){
@@ -3787,10 +3911,11 @@ async function fetchSectors(force){
   const r = await fetch('/api/sectors' + (force ? '?now=1' : ''));
   if(r.status === 401){ location.href = '/login'; return; }
   const d = await r.json();
-  if(d.api_count != null) updateApiBadge(d.api_count);
+  if(d.api_count != null) updateApiBadge(d.api_count, d.api_cooldown_min, d.api_err);
   SECTORS = d.sectors || [];
+  const secErr = d.err ? ` • ⚠️ ${d.err}` : (d.api_cooldown_min ? ` • ⏸ FYERS paused (${d.api_cooldown_min}m): ${d.api_err || ''}` : '');
   document.getElementById('secMeta').innerText = d.ok
-    ? `Nifty ${d.nifty>0?'+':''}${d.nifty}% • Updated ${d.at || '...'} • Click any sector to inspect stocks`
+    ? `Nifty ${d.nifty>0?'+':''}${d.nifty}% • Updated ${d.at || '...'} • Click any sector to inspect stocks${secErr}`
     : 'Connect Fyers first';
   const tb = document.getElementById('secBody');
   if(!SECTORS.length){
@@ -3982,7 +4107,7 @@ function renderRev(){
           <th>D Confirmation (No Lag)</th>
           <th>3-Layer OI Buildup (Fut + 5D + Opt Chain)</th>
           <th>LTP / RVOL / CLV</th>
-          <th>Target (1.8x) / SL (0.8x)</th>
+          <th>Target (2.0x) / SL (1.2x)</th>
         </tr></thead>
         <tbody>${arr.length ? arr.map(x => `
           <tr>
@@ -4021,7 +4146,7 @@ async function pollRev(){
   const r = await fetch('/api/reversals');
   if(r.status === 401){ location.href = '/login'; return; }
   const d = await r.json();
-  if(d.api_count != null) updateApiBadge(d.api_count);
+  if(d.api_count != null) updateApiBadge(d.api_count, d.api_cooldown_min, d.api_err);
   REV_DATA = d;
   document.getElementById('revMsg').innerText = d.msg || '';
   document.getElementById('revMonthlyInfo').innerText = d.monthly_status || '';
