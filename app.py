@@ -84,7 +84,8 @@ REV = {
 REV_MODEL = {
     "date": "", "bull_fn": None, "bear_fn": None,
     "bull_fast_fn": None, "bear_fast_fn": None,
-    "bull_hr": "", "bear_hr": "", "bull_edge": False, "bear_edge": False
+    "bull_hr": "", "bear_hr": "", "bull_edge": False, "bear_edge": False,
+    "bull_base": 0.35, "bear_base": 0.35
 }
 MONTHLY_MAP = {}
 NIFTY_DAILY_CACHE = {"date": "", "bars": []}
@@ -121,7 +122,7 @@ TRENDING_LOCK = threading.Lock()
 EOD_DONE = {"date": ""}
 PRELOAD_DONE = {"date": "", "running": False}
 LAST_RUN = {"desk": 0.0, "sector": 0.0, "pulse": 0.0, "rev": 0.0, "h1": 0.0, "h3": 0.0}
-LOCK, LAST = threading.Lock(), [0.0]
+LOCK, LAST, REQ_WINDOW = threading.Lock(), [0.0], deque()
 HEAVY_SCAN_LOCK = threading.Lock()
 POLLER_LOCK = threading.Lock()
 POLLER_STARTED = [False]
@@ -223,7 +224,7 @@ def patch_o930_safety(resp):
 })();
 </script></body>"""
             if "</body>" in body and "_origRun" not in body:
-                body = body.replace("Home (v9.5)", "Home (v9.7)").replace("</body>", guard_js, 1)
+                body = body.replace("Home (v9.5)", "Home (v9.8)").replace("</body>", guard_js, 1)
                 resp.set_data(body)
         elif request.path == "/o930/data" and resp.content_type and "application/json" in resp.content_type:
             raw = resp.get_data(as_text=True)
@@ -456,19 +457,37 @@ def api(path, **params):
         raise Exception(f"FYERS paused ({mins}m left): {reason}")
     cfg = load_config()
     hdrs = {"Authorization": f"{cfg['app_id']}:{cfg['access_token']}", "User-Agent": UA}
-    for attempt in range(3):
+    for attempt in range(4):
         with LOCK:
-            time.sleep(max(0, 0.62 - (time.time() - LAST[0])))
-            LAST[0] = time.time()
+            t_now = time.time()
+            while REQ_WINDOW and (t_now - REQ_WINDOW[0] >= 61.5):
+                REQ_WINDOW.popleft()
+            # Strict FYERS Standard plan guard: max 44 calls per rolling 61.5s window (safely under 50 req/min!)
+            if len(REQ_WINDOW) >= 44:
+                wait_win = 61.8 - (t_now - REQ_WINDOW[0])
+                if wait_win > 0:
+                    time.sleep(wait_win)
+                t_now = time.time()
+                while REQ_WINDOW and (t_now - REQ_WINDOW[0] >= 61.5):
+                    REQ_WINDOW.popleft()
+            gap = 0.35 - (time.time() - LAST[0])
+            if gap > 0:
+                time.sleep(gap)
+            now_ts = time.time()
+            LAST[0] = now_ts
+            REQ_WINDOW.append(now_ts)
+
         resp = requests.get(BASE + path, params=params, timeout=14, headers=hdrs)
-        if resp.status_code == 429 and attempt < 2:
-            time.sleep(3.0 * (attempt + 1))
+        if resp.status_code == 429 and attempt < 3:
+            time.sleep(62.0)
+            with LOCK:
+                REQ_WINDOW.clear()
             continue
         try:
             r = resp.json()
         except Exception:
-            if attempt < 2:
-                time.sleep(2.0)
+            if attempt < 3:
+                time.sleep(2.5)
                 continue
             raise Exception(f"FYERS HTTP {resp.status_code}")
         if r.get("s") != "ok":
@@ -479,19 +498,26 @@ def api(path, **params):
                 or ("requests/day" in low) or ("daily limit" in low)
                 or ("day limit" in low) or ("per day" in low)
             )
-            is_rate = (
-                ("rate limit" in low) or ("too many" in low)
-                or ("per minute" in low) or ("per second" in low)
+            is_min_cap = (
+                ("requests/minute" in low) or ("50 requests" in low)
+                or ("per minute" in low) or ("minute" in low and "limit" in low)
                 or ("plan limit" in low and not is_daily_cap)
             )
-            if is_rate and attempt < 2:
+            is_sec_cap = ("per second" in low) or ("rate limit" in low) or ("too many" in low)
+            if is_min_cap and attempt < 3:
+                # Wait out FYERS 1-minute window cleanly so Train Model / 3Y Map NEVER aborts!
+                time.sleep(62.0)
+                with LOCK:
+                    REQ_WINDOW.clear()
+                continue
+            if is_sec_cap and attempt < 3:
                 time.sleep(3.5 * (attempt + 1))
                 continue
             bump_api_usage(limit_hit=is_daily_cap, err_msg=msg)
             raise Exception(msg)
         bump_api_usage(limit_hit=False)
         return r
-    raise Exception("FYERS per-minute rate limit busy — wait 30s and retry.")
+    raise Exception("FYERS rate limit retries exhausted — wait 60s and retry.")
 
 def fno():
     if S["fno_date"] != today() or not S["fno"]:
@@ -1675,27 +1701,35 @@ def apex_features_from_bars(sym, bars, cs_maps, with_labels=True):
 
         yb = ys = yb_fast = ys_fast = None
         bdays = sdays = None
+        br_out = sr_out = None
         if with_labels:
             max_k = min(5, len(cl) - 1 - i)
             if max_k >= 5:
-                # Realistic 1–5D Daily Swing Barrier: +2.0x ATR Target vs -1.2x ATR SL (1:1.67 RR, avoids 1-day noise wicks)
-                b_tgt, b_sl = cl[i] + 2.0 * atr, cl[i] - 1.2 * atr
-                yb, bdays = 0, 5
+                # 1–5D Option-Swing Barrier: +1.5x ATR Target vs -1.0x ATR SL + Honest 5-Day Mark-to-Market Exit
+                b_tgt, b_sl = cl[i] + 1.5 * atr, cl[i] - 1.0 * atr
+                b_hit, bdays, br_out = False, 5, None
                 for k in range(1, 6):
                     if l[i + k] <= b_sl:
-                        yb, bdays = 0, k; break
+                        b_hit, bdays, br_out = True, k, -1.0; break
                     if h[i + k] >= b_tgt:
-                        yb, bdays = 1, k; break
+                        b_hit, bdays, br_out = True, k, 1.5; break
+                if not b_hit:
+                    br_out = clamp((cl[i + 5] - cl[i]) / atr, -1.0, 1.5)
+                yb = 1 if br_out >= 0.5 else 0
 
-                s_tgt, s_sl = cl[i] - 2.0 * atr, cl[i] + 1.2 * atr
-                ys, sdays = 0, 5
+                s_tgt, s_sl = cl[i] - 1.5 * atr, cl[i] + 1.0 * atr
+                s_hit, sdays, sr_out = False, 5, None
                 for k in range(1, 6):
                     if h[i + k] >= s_sl:
-                        ys, sdays = 0, k; break
+                        s_hit, sdays, sr_out = True, k, -1.0; break
                     if l[i + k] <= s_tgt:
-                        ys, sdays = 1, k; break
+                        s_hit, sdays, sr_out = True, k, 1.5; break
+                if not s_hit:
+                    sr_out = clamp((cl[i] - cl[i + 5]) / atr, -1.0, 1.5)
+                ys = 1 if sr_out >= 0.5 else 0
 
-                b_fast_tgt = cl[i] + 1.2 * atr
+                # Fast-Ignition Head: +1.0x ATR impulse within 1..3 trading days
+                b_fast_tgt = cl[i] + 1.0 * atr
                 yb_fast = 0
                 for k in range(1, 4):
                     if l[i + k] <= b_sl:
@@ -1703,7 +1737,7 @@ def apex_features_from_bars(sym, bars, cs_maps, with_labels=True):
                     if h[i + k] >= b_fast_tgt:
                         yb_fast = 1; break
 
-                s_fast_tgt = cl[i] - 1.2 * atr
+                s_fast_tgt = cl[i] - 1.0 * atr
                 ys_fast = 0
                 for k in range(1, 4):
                     if h[i + k] >= s_sl:
@@ -1723,7 +1757,7 @@ def apex_features_from_bars(sym, bars, cs_maps, with_labels=True):
             "abs_bull": bool(clv >= 0.62 and (rvol >= 1.15 or effort_vs_spread >= 0.25)),
             "abs_bear": bool(clv <= 0.38 and (rvol >= 1.15 or effort_vs_spread >= 0.25)),
             "bull_gate": bull_gate, "bear_gate": bear_gate,
-            "bdays": bdays, "sdays": sdays,
+            "bdays": bdays, "sdays": sdays, "br_out": br_out, "sr_out": sr_out,
             "close": round(float(cl[i]), 2), "high": round(float(h[i]), 2), "low": round(float(l[i]), 2),
             "w_tr": w_tr, "w_pb": bool(w_pb > 0.5), "w_in_disc": w_in_disc, "w_in_prem": w_in_prem,
             "w_pb_depth": round(w_pb_depth * 100)
@@ -1732,9 +1766,11 @@ def apex_features_from_bars(sym, bars, cs_maps, with_labels=True):
     return out
 
 def _fit_calibrated_ensemble(by_day_rows, all_days, side_name):
-    """Chronological Purged 3-Way Split (Train -> 7D Purge -> Platt Calibration -> 7D Purge -> 40D Holdout)."""
+    """Chronological Purged 3-Way Split (Train -> 7D Purge -> Platt Calibration -> 7D Purge -> 40D Holdout).
+    Reports HONEST realized 5-day Mark-to-Market Expectancy (EV in R), Profit Factor, and Win Rate!
+    """
     if HistGradientBoostingClassifier is None or len(all_days) < 85:
-        return None, None, "Calibrating (need ≥85 days)", False
+        return None, None, "Calibrating (need ≥85 days)", False, 0.35
 
     purge = 7
     test_days = all_days[-40:]
@@ -1755,7 +1791,9 @@ def _fit_calibrated_ensemble(by_day_rows, all_days, side_name):
 
     X_tr, y_tr, yf_tr = stack_xy(train_days)
     if X_tr is None or len(X_tr) < 120 or len(set(y_tr)) < 2:
-        return None, None, f"Insufficient {side_name} events ({0 if X_tr is None else len(X_tr)})", False
+        return None, None, f"Insufficient {side_name} events ({0 if X_tr is None else len(X_tr)})", False, 0.35
+
+    base_rate = float(np.mean(y_tr))
 
     def build_raw_ens(X, y):
         gb = HistGradientBoostingClassifier(
@@ -1799,43 +1837,44 @@ def _fit_calibrated_ensemble(by_day_rows, all_days, side_name):
     cal_main = make_calibrator(raw_main, cal_days, 1)
     cal_fast = make_calibrator(raw_fast, cal_days, 2)
 
-    hits, ds = [], []
+    r_outs, wins, ds = [], [], []
     for d in test_days:
         rows_d = by_day_rows.get(d)
         if not rows_d:
             continue
         Xt = np.array([r[0] for r in rows_d], float)
-        yt = np.array([r[1] for r in rows_d], int)
-        dt = [r[3] for r in rows_d]
         p = cal_main(Xt)
         for j in np.argsort(p)[-2:]:
-            if p[j] >= 0.34:
-                hits.append(yt[j]); ds.append(dt[j])
-    if len(hits) < 10:
-        hits, ds = [], []
+            if p[j] >= max(0.32, base_rate * 1.05):
+                ro = float(rows_d[j][4])
+                r_outs.append(ro)
+                wins.append(1 if ro > 0 else 0)
+                ds.append(rows_d[j][3])
+    if len(r_outs) < 12:
+        r_outs, wins, ds = [], [], []
         for d in test_days:
             rows_d = by_day_rows.get(d)
             if not rows_d:
                 continue
             Xt = np.array([r[0] for r in rows_d], float)
-            yt = np.array([r[1] for r in rows_d], int)
-            dt = [r[3] for r in rows_d]
             p = cal_main(Xt)
             for j in np.argsort(p)[-2:]:
-                hits.append(yt[j]); ds.append(dt[j])
+                ro = float(rows_d[j][4])
+                r_outs.append(ro)
+                wins.append(1 if ro > 0 else 0)
+                ds.append(rows_d[j][3])
 
-    if hits:
-        hr = float(np.mean(hits))
-        rr = 2.0 / 1.2
-        ev = hr * rr - (1.0 - hr) * 1.0
-        wins_r = sum(hits) * rr
-        loss_r = max(len(hits) - sum(hits), 1) * 1.0
-        pf = wins_r / loss_r
+    if r_outs:
+        hr = float(np.mean(wins))
+        ev = float(np.mean(r_outs))
+        pos_r = sum(x for x in r_outs if x > 0)
+        neg_r = abs(sum(x for x in r_outs if x < 0))
+        pf = pos_r / max(neg_r, 0.25)
         avg_d = float(np.mean(ds))
-        active_edge = (ev >= 0.10)
-        badge = "✅ ACTIVE EDGE" if active_edge else "⚠️ WEAK EDGE"
+        active_edge = (ev >= 0.08 and pf >= 1.15)
+        badge = "✅ ACTIVE EDGE" if active_edge else ("⚖️ NEUTRAL" if ev >= -0.05 else "⚠️ WEAK EDGE")
         hr_txt = (
-            f"40D Purged 1–5D Backtest (1:1.67): {100*hr:.0f}% Hit ({len(hits)} setups) • "
+            f"40D Purged 1–5D Backtest (1.5x/1.0x + 5D MTM): {100*hr:.0f}% Win ({len(r_outs)} setups) • "
             f"EV: {ev:+.2f}R • PF: {pf:.2f} • Avg {avg_d:.1f}D • {badge}"
         )
     else:
@@ -1846,13 +1885,14 @@ def _fit_calibrated_ensemble(by_day_rows, all_days, side_name):
     final_cal_days = all_days[-25:] if len(all_days) > 70 else []
     Xf, yf1, yf2 = stack_xy(all_tr_days)
     if Xf is not None and len(set(yf1)) >= 2:
+        base_rate = float(np.mean(yf1))
         fin_raw_main = build_raw_ens(Xf, yf1)
         fin_raw_fast = build_raw_ens(Xf, yf2) if len(set(yf2)) >= 2 else (lambda M: np.full(len(M), 0.35))
         fin_main = make_calibrator(fin_raw_main, final_cal_days, 1)
         fin_fast = make_calibrator(fin_raw_fast, final_cal_days, 2)
     else:
         fin_main, fin_fast = cal_main, cal_fast
-    return fin_main, fin_fast, hr_txt, active_edge
+    return fin_main, fin_fast, hr_txt, active_edge, base_rate
 
 def enrich_oi_buildup(sym, side_lbl, ltp, chg_pct):
     """3-Layer OI Buildup Confirmation Engine (quota-safe with 10-min cache):
@@ -2010,10 +2050,10 @@ def train_reversal_model():
         if n % 40 == 0:
             REV["msg"] = f"Extracting Causal W+D SMC/Absorption/Alpha Features ({n+1}/{len(daily_by_sym)})..."
         for ts, f, yb, ys, ybf, ysf, m in apex_features_from_bars(s, c, cs_maps, with_labels=True):
-            if m["bull_gate"] and yb is not None and ybf is not None:
-                by_day_bull[ts].append((f, yb, ybf, m["bdays"]))
-            if m["bear_gate"] and ys is not None and ysf is not None:
-                by_day_bear[ts].append((f, ys, ysf, m["sdays"]))
+            if m["bull_gate"] and yb is not None and ybf is not None and m["br_out"] is not None:
+                by_day_bull[ts].append((f, yb, ybf, m["bdays"], m["br_out"]))
+            if m["bear_gate"] and ys is not None and ysf is not None and m["sr_out"] is not None:
+                by_day_bear[ts].append((f, ys, ysf, m["sdays"], m["sr_out"]))
 
     all_days = sorted(set(by_day_bull.keys()) | set(by_day_bear.keys()))
     if len(all_days) < 85:
@@ -2022,14 +2062,15 @@ def train_reversal_model():
     if len(daily_by_sym) < 120:
         raise Exception(f"Only {len(daily_by_sym)} stocks loaded (FYERS pause/incomplete cache) — will auto-retry when full cache ready.")
 
-    REV["msg"] = "Training Dual-Head Calibrated 3-Model Ensemble (1–5D 1:1.67 + 1–3D Fast Ignition)..."
-    b_fn, bf_fn, b_hr, b_edge = _fit_calibrated_ensemble(by_day_bull, all_days, "BULL")
-    s_fn, sf_fn, s_hr, s_edge = _fit_calibrated_ensemble(by_day_bear, all_days, "BEAR")
+    REV["msg"] = "Training Dual-Head Calibrated 3-Model Ensemble (1–5D 1.5x/1.0x MTM + 1–3D Fast Ignition)..."
+    b_fn, bf_fn, b_hr, b_edge, b_base = _fit_calibrated_ensemble(by_day_bull, all_days, "BULL")
+    s_fn, sf_fn, s_hr, s_edge, s_base = _fit_calibrated_ensemble(by_day_bear, all_days, "BEAR")
 
     REV_MODEL.update(
         date=today(), bull_fn=b_fn, bear_fn=s_fn,
         bull_fast_fn=bf_fn, bear_fast_fn=sf_fn,
-        bull_hr=b_hr, bear_hr=s_hr, bull_edge=b_edge, bear_edge=s_edge
+        bull_hr=b_hr, bear_hr=s_hr, bull_edge=b_edge, bear_edge=s_edge,
+        bull_base=b_base, bear_base=s_base
     )
 
 def rev_scan_job(force_retrain=False, lock_eod=False):
@@ -2094,35 +2135,38 @@ def rev_scan_job(force_retrain=False, lock_eod=False):
             if meta["bear_gate"]:
                 Xs_list.append(f); ms_list.append((s, meta))
 
-        rr_mult = 2.0 / 1.2
+        rr_mult = 1.5
+        b_base = float(REV_MODEL.get("bull_base") or 0.35)
+        s_base = float(REV_MODEL.get("bear_base") or 0.35)
+
         if Xb_list and REV_MODEL["bull_fn"] is not None:
             Xb = np.array(Xb_list, float)
             pb = REV_MODEL["bull_fn"](Xb)
             pbf = REV_MODEL["bull_fast_fn"](Xb) if REV_MODEL["bull_fast_fn"] else np.full(len(Xb), 0.35)
             for i, (s, m) in enumerate(mb_list):
                 pr, pr_f = float(pb[i]), float(pbf[i])
-                if pr >= 0.22:
-                    tags = []
-                    if m["bull_sw20"]: tags.append("10/20D Sweep")
-                    elif m["bull_sw"]: tags.append("5D Sweep")
-                    if m["abs_bull"]: tags.append("Wyckoff Absorb")
-                    if m["lw"] >= 42: tags.append(f"LW {m['lw']}%")
-                    if m["nr5"] or m["comp"] <= 0.78: tags.append("Coil")
-                    if m["rs_sec1"] >= 0.5: tags.append(f"Sec α +{m['rs_sec1']:.1f}%")
-                    if m["mw_bull"]: tags.append("M+W Discount")
-                    sl_dist = max(1.0 * m["atr"], min(1.5 * m["atr"], (m["close"] - m["low"]) + 0.15 * m["atr"]))
-                    bull_cands.append({
-                        "sym": s, "sector": SECTOR.get(s, "OTHER"),
-                        "prob": round(pr * 100, 1), "fast_prob": round(pr_f * 100, 1),
-                        "ev": round(pr * rr_mult - (1.0 - pr), 2),
-                        "m_tag": m["m_tag"], "w_tag": m["w_tag"], "mw_aligned": m["mw_bull"],
-                        "sig_date": m["sig_date"], "ltp": m["close"], "chg": m["chg"],
-                        "tgt": round(m["close"] + 2.0 * m["atr"], 2),
-                        "sl": round(m["close"] - sl_dist, 2),
-                        "rvol": m["rvol"], "clv": m["clv"], "er5": m["er5"],
-                        "tags": ", ".join(tags) or "Bottom Reclaim",
-                        "rank": pr + 0.25 * pr_f + (0.06 if m["mw_bull"] else (0.02 if m["w_bull_ok"] else 0.0)) + (0.02 if m["bull_sw20"] else 0.0)
-                    })
+                tags = []
+                if m["bull_sw20"]: tags.append("10/20D Sweep")
+                elif m["bull_sw"]: tags.append("5D Sweep")
+                if m["abs_bull"]: tags.append("Wyckoff Absorb")
+                if m["lw"] >= 42: tags.append(f"LW {m['lw']}%")
+                if m["nr5"] or m["comp"] <= 0.78: tags.append("Coil")
+                if m["rs_sec1"] >= 0.5: tags.append(f"Sec α +{m['rs_sec1']:.1f}%")
+                if m["mw_bull"]: tags.append("M+W Discount")
+                sl_dist = max(0.9 * m["atr"], min(1.3 * m["atr"], (m["close"] - m["low"]) + 0.15 * m["atr"]))
+                bull_cands.append({
+                    "sym": s, "sector": SECTOR.get(s, "OTHER"),
+                    "prob": round(pr * 100, 1), "fast_prob": round(pr_f * 100, 1),
+                    "ev": round(pr * rr_mult - (1.0 - pr), 2),
+                    "lift": round(pr / max(b_base, 0.10), 2),
+                    "m_tag": m["m_tag"], "w_tag": m["w_tag"], "mw_aligned": m["mw_bull"],
+                    "sig_date": m["sig_date"], "ltp": m["close"], "chg": m["chg"],
+                    "tgt": round(m["close"] + 1.5 * m["atr"], 2),
+                    "sl": round(m["close"] - sl_dist, 2),
+                    "rvol": m["rvol"], "clv": m["clv"], "er5": m["er5"],
+                    "tags": ", ".join(tags) or "Bottom Reclaim",
+                    "rank": pr + 0.25 * pr_f + (0.06 if m["mw_bull"] else (0.02 if m["w_bull_ok"] else 0.0)) + (0.02 if m["bull_sw20"] else 0.0)
+                })
 
         if Xs_list and REV_MODEL["bear_fn"] is not None:
             Xs = np.array(Xs_list, float)
@@ -2130,28 +2174,28 @@ def rev_scan_job(force_retrain=False, lock_eod=False):
             psf = REV_MODEL["bear_fast_fn"](Xs) if REV_MODEL["bear_fast_fn"] else np.full(len(Xs), 0.35)
             for i, (s, m) in enumerate(ms_list):
                 pr, pr_f = float(ps[i]), float(psf[i])
-                if pr >= 0.22:
-                    tags = []
-                    if m["bear_sw20"]: tags.append("10/20D Sweep")
-                    elif m["bear_sw"]: tags.append("5D Sweep")
-                    if m["abs_bear"]: tags.append("Wyckoff Distrib")
-                    if m["uw"] >= 42: tags.append(f"UW {m['uw']}%")
-                    if m["nr5"] or m["comp"] <= 0.78: tags.append("Coil")
-                    if m["rs_sec1"] <= -0.5: tags.append(f"Sec α {m['rs_sec1']:.1f}%")
-                    if m["mw_bear"]: tags.append("M+W Premium")
-                    sl_dist = max(1.0 * m["atr"], min(1.5 * m["atr"], (m["high"] - m["close"]) + 0.15 * m["atr"]))
-                    bear_cands.append({
-                        "sym": s, "sector": SECTOR.get(s, "OTHER"),
-                        "prob": round(pr * 100, 1), "fast_prob": round(pr_f * 100, 1),
-                        "ev": round(pr * rr_mult - (1.0 - pr), 2),
-                        "m_tag": m["m_tag"], "w_tag": m["w_tag"], "mw_aligned": m["mw_bear"],
-                        "sig_date": m["sig_date"], "ltp": m["close"], "chg": m["chg"],
-                        "tgt": round(m["close"] - 2.0 * m["atr"], 2),
-                        "sl": round(m["close"] + sl_dist, 2),
-                        "rvol": m["rvol"], "clv": m["clv"], "er5": m["er5"],
-                        "tags": ", ".join(tags) or "Top Rejection",
-                        "rank": pr + 0.25 * pr_f + (0.06 if m["mw_bear"] else (0.02 if m["w_bear_ok"] else 0.0)) + (0.02 if m["bear_sw20"] else 0.0)
-                    })
+                tags = []
+                if m["bear_sw20"]: tags.append("10/20D Sweep")
+                elif m["bear_sw"]: tags.append("5D Sweep")
+                if m["abs_bear"]: tags.append("Wyckoff Distrib")
+                if m["uw"] >= 42: tags.append(f"UW {m['uw']}%")
+                if m["nr5"] or m["comp"] <= 0.78: tags.append("Coil")
+                if m["rs_sec1"] <= -0.5: tags.append(f"Sec α {m['rs_sec1']:.1f}%")
+                if m["mw_bear"]: tags.append("M+W Premium")
+                sl_dist = max(0.9 * m["atr"], min(1.3 * m["atr"], (m["high"] - m["close"]) + 0.15 * m["atr"]))
+                bear_cands.append({
+                    "sym": s, "sector": SECTOR.get(s, "OTHER"),
+                    "prob": round(pr * 100, 1), "fast_prob": round(pr_f * 100, 1),
+                    "ev": round(pr * rr_mult - (1.0 - pr), 2),
+                    "lift": round(pr / max(s_base, 0.10), 2),
+                    "m_tag": m["m_tag"], "w_tag": m["w_tag"], "mw_aligned": m["mw_bear"],
+                    "sig_date": m["sig_date"], "ltp": m["close"], "chg": m["chg"],
+                    "tgt": round(m["close"] - 1.5 * m["atr"], 2),
+                    "sl": round(m["close"] + sl_dist, 2),
+                    "rvol": m["rvol"], "clv": m["clv"], "er5": m["er5"],
+                    "tags": ", ".join(tags) or "Top Rejection",
+                    "rank": pr + 0.25 * pr_f + (0.06 if m["mw_bear"] else (0.02 if m["w_bear_ok"] else 0.0)) + (0.02 if m["bear_sw20"] else 0.0)
+                })
 
         bull_top = sorted(bull_cands, key=lambda x: x["rank"], reverse=True)[:6]
         bear_top = sorted(bear_cands, key=lambda x: x["rank"], reverse=True)[:6]
@@ -2163,9 +2207,9 @@ def rev_scan_job(force_retrain=False, lock_eod=False):
                 item.update(oi_info)
                 item["rank"] += oi_info["oi_score"]
                 oi_ok = oi_info["oi_score"] > 0
-                if item["mw_aligned"] and item["prob"] >= 40.0 and item["fast_prob"] >= 42.0 and oi_ok:
+                if item["mw_aligned"] and item["prob"] >= 38.0 and item["fast_prob"] >= 38.0 and oi_ok:
                     item["tier"] = "A+ APEX"
-                elif item["prob"] >= 38.0 and (item["mw_aligned"] or oi_ok):
+                elif (item["prob"] >= 33.0 or item["lift"] >= 1.10) and (item["mw_aligned"] or oi_ok):
                     item["tier"] = "STRONG"
                 else:
                     item["tier"] = "WATCH"
@@ -3329,7 +3373,7 @@ HTML_PAGE = """<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>QuantFlow v9.7</title>
+<title>QuantFlow v9.8</title>
 <style>
   *{box-sizing:border-box;font-family:system-ui,-apple-system,sans-serif}
   body{margin:0;background:#f4f6f9;color:#111827}
@@ -3390,7 +3434,7 @@ HTML_PAGE = """<!DOCTYPE html>
 </head>
 <body>
 <header>
-  <div class="brand">Quant<span>Flow</span> v9.7</div>
+  <div class="brand">Quant<span>Flow</span> v9.8</div>
   <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
     <span id="apiUsageBadge" class="badge" style="background:#334155;color:#e2e8f0" title="Today's FYERS REST API calls (Standard limit: 5,000/day)">API: 0/5k</span>
     <span class="badge {{ 'ok' if connected else 'off' }}">{{ 'FYERS LIVE' if connected else 'NOT CONNECTED' }}</span>
@@ -3500,7 +3544,7 @@ HTML_PAGE = """<!DOCTYPE html>
         <button class="btn" style="background:#0284c7;color:#fff;margin-left:auto" onclick="runRev(false)">&#9889; Scan M+W+D + OI</button>
         <button class="btn" style="background:#7c3aed;color:#fff" onclick="runRev(true)">&#129504; Retrain ML</button>
       </div>
-      <div id="revMsg" style="font-size:12px;color:#0284c7;font-weight:700;margin-bottom:6px">1–5D Option Swing Engine (Pure 1:1.67 Swing Barrier (2.0x / 1.2x ATR) + 1–3D Impulse + Futures &amp; Option Chain OI Buildup). Golden entry: 3:10–3:25 PM IST.</div>
+      <div id="revMsg" style="font-size:12px;color:#0284c7;font-weight:700;margin-bottom:6px">1–5D Option Swing Engine (1.5x / 1.0x ATR + 5D Mark-to-Market EV + 1–3D Impulse + Futures &amp; Option Chain OI Buildup). Golden entry: 3:10–3:25 PM IST.</div>
       <div class="controls" style="margin-bottom:0">
         <button class="btn rev-fbtn active" data-f="ALL" onclick="setRevFilter('ALL')">All Picks</button>
         <button class="btn turn rev-fbtn" data-f="APEX" onclick="setRevFilter('APEX')">🔥 A+ APEX Only</button>
@@ -4107,7 +4151,7 @@ function renderRev(){
           <th>D Confirmation (No Lag)</th>
           <th>3-Layer OI Buildup (Fut + 5D + Opt Chain)</th>
           <th>LTP / RVOL / CLV</th>
-          <th>Target (2.0x) / SL (1.2x)</th>
+          <th>Target (1.5x) / SL (1.0x)</th>
         </tr></thead>
         <tbody>${arr.length ? arr.map(x => `
           <tr>
