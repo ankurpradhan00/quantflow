@@ -126,6 +126,7 @@ LOCK, LAST, REQ_WINDOW = threading.Lock(), [0.0], deque()
 HEAVY_SCAN_LOCK = threading.Lock()
 POLLER_LOCK = threading.Lock()
 POLLER_STARTED = [False]
+FREEZE_BG_UNTIL = [0.0]
 
 # ---------- WEBSOCKET LIVE TICK ENGINE (SPOT ONLY, LITEMODE=FALSE) ----------
 LIVE_TICKS = {}
@@ -153,6 +154,20 @@ def atomic_json_write(path, data):
         os.replace(tmp, path)
     except Exception:
         pass
+
+
+def purge_heavy_ram(freeze_sec=1800):
+    """Free all heavy caches & sklearn models so Render 512MB stays safe during 9:30 Train / 3Y Map."""
+    FREEZE_BG_UNTIL[0] = max(FREEZE_BG_UNTIL[0], time.time() + freeze_sec)
+    PRELOAD_DONE["date"] = today()
+    for store in (DAILY_CACHE, H1_CACHE, M15_CACHE, DESK_CACHE, HW_SPARK_CACHE, OI_DETAIL_CACHE, FUT_5D_CACHE, WEEKLY_MAP, LIVE_QUOTE_CACHE):
+        store.clear()
+    NIFTY_DAILY_CACHE["bars"] = []
+    REV_MODEL.update(date="", bull_fn=None, bear_fn=None, bull_fast_fn=None, bear_fast_fn=None)
+    H1_MODEL.update(date="", bull_fn=None, bear_fn=None)
+    REGIME["squeezes"] = []
+    gc.collect()
+    gc.collect()
 
 def prune_old_caches():
     """Keep Render RAM lean by dropping stale previous-day cache entries."""
@@ -185,6 +200,9 @@ def is_admin():
 @app.before_request
 def require_access():
     ensure_poller_running()
+    p_low = (request.path or "").lower()
+    if p_low.startswith("/o930") and ("train" in p_low or request.args.get("job") == "train"):
+        purge_heavy_ram(2100)
     if not APP_PASSWORD:
         return
     if request.path in ("/health", "/login", "/logout", "/callback"):
@@ -217,6 +235,7 @@ def patch_o930_safety(resp):
           ? '9:30 Model is ALREADY loaded! Retraining uses ~880 FYERS API calls (~6-7 min). Still retrain?'
           : 'Start 9:30 Radar Model Training? Uses ~880 FYERS API calls (~6-7 min). Best run after 3:35 PM or with fresh quota.';
         if(!confirm(msg)) return;
+        try { await fetch('/api/free_ram', {method:'POST'}); } catch(e){}
       }
       return _origRun(j);
     };
@@ -224,7 +243,7 @@ def patch_o930_safety(resp):
 })();
 </script></body>"""
             if "</body>" in body and "_origRun" not in body:
-                body = body.replace("Home (v9.5)", "Home (v9.8)").replace("</body>", guard_js, 1)
+                body = body.replace("Home (v9.5)", "Home (v9.9)").replace("</body>", guard_js, 1)
                 resp.set_data(body)
         elif request.path == "/o930/data" and resp.content_type and "application/json" in resp.content_type:
             raw = resp.get_data(as_text=True)
@@ -516,6 +535,8 @@ def api(path, **params):
             bump_api_usage(limit_hit=is_daily_cap, err_msg=msg)
             raise Exception(msg)
         bump_api_usage(limit_hit=False)
+        if time.time() < FREEZE_BG_UNTIL[0] and (API_USAGE.get("count", 0) % 15 == 0):
+            gc.collect()
         return r
     raise Exception("FYERS rate limit retries exhausted — wait 60s and retry.")
 
@@ -3018,7 +3039,7 @@ def ai_pulse_job(use_llm=True):
 
 # ---------- 8. MASTER AUTO-RECORDER (AUTO-PRELOAD ALL TABS + EXACT 3m/5m/6m CADENCE) ----------
 def preload_heavy_tabs(is_eod=False):
-    if PRELOAD_DONE["running"]:
+    if PRELOAD_DONE["running"] or time.time() < FREEZE_BG_UNTIL[0]:
         return
     PRELOAD_DONE["running"] = True
     try:
@@ -3035,12 +3056,18 @@ def preload_heavy_tabs(is_eod=False):
             if len(STRUCT.get("rows") or []) < 50:
                 S["err"] = "Preload paused (incomplete data) — will auto-retry once FYERS is free."
                 return
+            if time.time() < FREEZE_BG_UNTIL[0]:
+                return
             if not REGIME["running"]:
                 REGIME.update(running=True, msg=f"{lbl}: Running GMM Regime & Squeeze ML...")
                 regime_squeeze_job()
+            if time.time() < FREEZE_BG_UNTIL[0]:
+                return
             if not REV["running"]:
                 REV.update(running=True, msg=f"{lbl}: Training APEX M+W+D Reversal + 3-Layer OI Engine...")
                 rev_scan_job(force_retrain=False, lock_eod=is_eod)
+            if time.time() < FREEZE_BG_UNTIL[0]:
+                return
             if not H1_SNIPER["running"]:
                 H1_SNIPER.update(running=True, msg=f"{lbl}: Scanning D/1H Swing Sniper...")
                 h1_sniper_job(force_retrain=False)
@@ -3105,7 +3132,7 @@ def master_poller():
             live = is_td and "09:15" <= hm <= "15:35"
             under_cap = (ts_now >= API_USAGE.get("limit_hit_until", 0)) and (API_USAGE.get("count", 0) < 4300)
 
-            if connected() and under_cap:
+            if connected() and under_cap and (ts_now >= FREEZE_BG_UNTIL[0]):
                 if (live and ts_now - LAST_RUN["desk"] >= 175) or (today(), "NIFTY", "", 11) not in DESK_CACHE:
                     LAST_RUN["desk"] = ts_now
                     record_all_indices()
@@ -3149,6 +3176,13 @@ def ensure_poller_running():
 def health():
     ensure_poller_running()
     return "ok"
+
+@app.route("/api/free_ram", methods=["POST"])
+def api_free_ram():
+    if not is_admin():
+        return jsonify(error="Admin only"), 403
+    purge_heavy_ram(2100)
+    return jsonify(ok=True, msg="Heavy caches cleared & background preload paused for 35 min.")
 
 @app.route("/")
 def home():
@@ -3199,7 +3233,9 @@ def callback():
                 LAST_RUN["pulse"] = time.time()
                 AI_PULSE["running"] = True
                 ai_pulse_job(use_llm=True)
-            if PRELOAD_DONE["date"] != today() and not PRELOAD_DONE["running"]:
+            if not os.path.exists("model930.joblib"):
+                time.sleep(30)
+            if time.time() >= FREEZE_BG_UNTIL[0] and PRELOAD_DONE["date"] != today() and not PRELOAD_DONE["running"]:
                 preload_heavy_tabs(is_eod=False)
         threading.Thread(target=boot_init, daemon=True).start()
         return redirect("/")
@@ -3321,7 +3357,8 @@ def api_build_monthly():
     if not is_admin():
         return jsonify(error="Admin only"), 403
     if connected() and not REV["monthly_running"]:
-        REV.update(monthly_running=True, msg="Starting 3Y Monthly Structure Map build (~650 API calls, 1x/month)...")
+        purge_heavy_ram(1500)
+        REV.update(monthly_running=True, msg="RAM freed • Starting 3Y Monthly Structure Map build (~650 API calls, 1x/month)...")
         threading.Thread(target=build_monthly_map_3y_job, daemon=True).start()
     return jsonify(ok=True)
 
@@ -3373,7 +3410,7 @@ HTML_PAGE = """<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>QuantFlow v9.8</title>
+<title>QuantFlow v9.9</title>
 <style>
   *{box-sizing:border-box;font-family:system-ui,-apple-system,sans-serif}
   body{margin:0;background:#f4f6f9;color:#111827}
@@ -3434,7 +3471,7 @@ HTML_PAGE = """<!DOCTYPE html>
 </head>
 <body>
 <header>
-  <div class="brand">Quant<span>Flow</span> v9.8</div>
+  <div class="brand">Quant<span>Flow</span> v9.9</div>
   <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap">
     <span id="apiUsageBadge" class="badge" style="background:#334155;color:#e2e8f0" title="Today's FYERS REST API calls (Standard limit: 5,000/day)">API: 0/5k</span>
     <span class="badge {{ 'ok' if connected else 'off' }}">{{ 'FYERS LIVE' if connected else 'NOT CONNECTED' }}</span>
