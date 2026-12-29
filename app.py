@@ -4470,7 +4470,11 @@ try:
     ))
 except Exception as _o930_err:
     print("open930 blueprint skipped:", _o930_err)
-
+try:
+    import auto_pilot as _ap_mod
+    _ap_mod.init(app, globals())
+except Exception as _ap_err:
+    print("auto_pilot skipped:", _ap_err)
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 5000))
     app.run(host="0.0.0.0", port=port, debug=False)
