@@ -6,3 +6,4 @@ scikit-learn
 joblib
 fyers-apiv3
 pyotp
+lightgbm
