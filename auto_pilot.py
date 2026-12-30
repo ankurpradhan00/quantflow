@@ -3,6 +3,7 @@ import re
 import gc
 import json
 import time
+import zlib
 import base64
 import hashlib
 import threading
@@ -19,9 +20,24 @@ except Exception:
 AP_LOCK = threading.Lock()
 LOGIN_LOCK = threading.Lock()
 TICK_LOCK = threading.Lock()
+CLOUD_LOCK = threading.Lock()
 AP_STARTED = [False]
-AP_LOG = deque(maxlen=35)
+AP_LOG = deque(maxlen=40)
 STATE_CACHE_FILE = "state_cache.json"
+
+CLOUD_STATE_KEY = "qf:state_v1"
+CLOUD_FILES_KEY = "qf:files_v1"
+CLOUD_TOKEN_KEY = "qf:token_v1"
+CLOUD_TTL_SEC = 604800  # 7 days
+
+SKIP_JSON_FILES = {
+    STATE_CACHE_FILE,
+    "config.json",
+    "manifest.json",
+    "package.json",
+    "package-lock.json",
+    "tsconfig.json",
+}
 
 AP_STATE = {
     "login_date": "",
@@ -34,6 +50,14 @@ AP_STATE = {
     "last_cron_at": "Not pinged yet",
     "cooldown_until": 0.0,
     "last_save_ts": 0.0,
+    "last_cloud_ts": 0.0,
+    "last_cloud_hash": "",
+    "last_files_hash": "",
+    "cloud_ok": None,
+    "cloud_msg": "Checking Upstash Redis...",
+    "cloud_last_sync": "Not synced yet",
+    "cloud_kb": 0.0,
+    "restore_src": "None (fresh boot)",
     "detected_o930": {},
 }
 
@@ -55,6 +79,149 @@ def _fail(g, msg):
     AP_STATE["last_login_at"] = g["now"]().strftime("%H:%M:%S IST")
     _log(g, f"FAIL: {msg}")
     return False, msg
+
+
+def _upstash_cfg():
+    url = os.environ.get("UPSTASH_REDIS_REST_URL", "").strip().strip('"').strip("'").rstrip("/")
+    tok = os.environ.get("UPSTASH_REDIS_REST_TOKEN", "").strip().strip('"').strip("'")
+    return url, tok
+
+
+def _upstash_cmd(cmd_list, timeout=8):
+    url, tok = _upstash_cfg()
+    if not url or not tok:
+        return False, "UPSTASH env vars missing"
+    try:
+        r = requests.post(
+            url,
+            headers={
+                "Authorization": f"Bearer {tok}",
+                "Content-Type": "application/json",
+            },
+            json=cmd_list,
+            timeout=timeout,
+        )
+        if r.status_code >= 400:
+            return False, f"HTTP {r.status_code}: {r.text[:140]}"
+        j = r.json()
+        if "error" in j:
+            return False, str(j["error"])[:140]
+        return True, j.get("result")
+    except Exception as e:
+        return False, str(e)[:140]
+
+
+def _pack_json(obj):
+    raw = json.dumps(obj, separators=(",", ":"), default=str).encode("utf-8")
+    digest = hashlib.sha1(raw).hexdigest()
+    comp = zlib.compress(raw, level=6)
+    b64 = base64.b64encode(comp).decode("ascii")
+    return b64, digest, round(len(b64) / 1024.0, 1)
+
+
+def _unpack_json(b64_str):
+    if not b64_str or not isinstance(b64_str, str):
+        return None
+    raw = zlib.decompress(base64.b64decode(b64_str.encode("ascii")))
+    return json.loads(raw.decode("utf-8"))
+
+
+def _collect_local_json_files():
+    """Safely capture auxiliary local JSON caches (e.g. 3m OI history, 9:30 Radar cache)."""
+    bundle = {}
+    try:
+        for fname in os.listdir("."):
+            if not fname.endswith(".json") or fname in SKIP_JSON_FILES or fname.startswith("."):
+                continue
+            if not os.path.isfile(fname):
+                continue
+            sz = os.path.getsize(fname)
+            if 2 < sz <= 450_000:
+                with open(fname, "r", encoding="utf-8") as f:
+                    txt = f.read()
+                json.loads(txt)  # verify valid JSON before syncing
+                bundle[fname] = txt
+    except Exception:
+        pass
+    return bundle
+
+
+def _push_cloud_sync(g, payload=None, force=False):
+    url, tok = _upstash_cfg()
+    if not url or not tok:
+        AP_STATE["cloud_ok"] = False
+        AP_STATE["cloud_msg"] = "Disabled (add UPSTASH_REDIS_REST_URL & TOKEN on Render)"
+        return False, AP_STATE["cloud_msg"]
+
+    if not CLOUD_LOCK.acquire(blocking=force):
+        return True, "Sync already in progress"
+
+    try:
+        now_ts = time.time()
+        if not force and (now_ts - AP_STATE["last_cloud_ts"] < 120):
+            return True, "Throttled"
+
+        synced_parts = []
+        total_kb = 0.0
+
+        # 1) Main tab state cache
+        if payload is not None:
+            b64, digest, kb = _pack_json(payload)
+            if force or digest != AP_STATE["last_cloud_hash"]:
+                ok, res = _upstash_cmd(["SET", CLOUD_STATE_KEY, b64, "EX", str(CLOUD_TTL_SEC)], timeout=10)
+                if not ok:
+                    AP_STATE["cloud_ok"] = False
+                    AP_STATE["cloud_msg"] = f"Write failed: {res}"
+                    _log(g, f"Upstash state sync failed: {res}")
+                    return False, AP_STATE["cloud_msg"]
+                AP_STATE["last_cloud_hash"] = digest
+                total_kb += kb
+                synced_parts.append(f"tabs({kb}KB)")
+
+        # 2) Auxiliary local JSON files (OI history / 9:30 radar caches)
+        files_bundle = _collect_local_json_files()
+        if files_bundle:
+            fb64, fdig, fkb = _pack_json(files_bundle)
+            if force or fdig != AP_STATE["last_files_hash"]:
+                ok_f, _ = _upstash_cmd(["SET", CLOUD_FILES_KEY, fb64, "EX", str(CLOUD_TTL_SEC)], timeout=10)
+                if ok_f:
+                    AP_STATE["last_files_hash"] = fdig
+                    total_kb += fkb
+                    synced_parts.append(f"files:{len(files_bundle)}({fkb}KB)")
+
+        # 3) Today's FYERS token (avoids mid-day relogin lag after restart)
+        cfg = g["load_config"]()
+        if cfg.get("access_token") and cfg.get("token_date") == g["today"]():
+            tok_obj = {
+                "access_token": cfg.get("access_token"),
+                "token_date": cfg.get("token_date"),
+                "token_hm": cfg.get("token_hm", ""),
+            }
+            tb64, _, _ = _pack_json(tok_obj)
+            _upstash_cmd(["SET", CLOUD_TOKEN_KEY, tb64, "EX", "86400"], timeout=8)
+
+        AP_STATE["last_cloud_ts"] = now_ts
+        AP_STATE["cloud_ok"] = True
+        if synced_parts:
+            AP_STATE["cloud_kb"] = round(total_kb, 1)
+            AP_STATE["cloud_last_sync"] = g["now"]().strftime("%H:%M:%S IST")
+            AP_STATE["cloud_msg"] = f"Synced {', '.join(synced_parts)}"
+            _log(g, f"Upstash Cloud Sync OK: {', '.join(synced_parts)}")
+        elif force:
+            ok_p, res_p = _upstash_cmd(["PING"], timeout=8)
+            if not ok_p:
+                AP_STATE["cloud_ok"] = False
+                AP_STATE["cloud_msg"] = f"PING failed: {res_p}"
+                return False, AP_STATE["cloud_msg"]
+            AP_STATE["cloud_last_sync"] = g["now"]().strftime("%H:%M:%S IST")
+            AP_STATE["cloud_msg"] = f"Connected (PING={res_p}; waiting for scan data)"
+        return True, AP_STATE["cloud_msg"]
+    except Exception as e:
+        AP_STATE["cloud_ok"] = False
+        AP_STATE["cloud_msg"] = f"Sync error: {str(e)[:120]}"
+        return False, AP_STATE["cloud_msg"]
+    finally:
+        CLOUD_LOCK.release()
 
 
 def _cap_sklearn_ram(g):
@@ -80,71 +247,192 @@ def _trim_ram(g):
     gc.collect()
 
 
-def _save_state_cache(g, force=False):
+def _build_state_payload(g):
+    wm_lean = {}
+    for sym, info in list((g.get("WEEKLY_MAP") or {}).items()):
+        if isinstance(info, dict):
+            wm_lean[sym] = {
+                k: info.get(k) for k in (
+                    "sym", "sector", "ltp", "trend", "wave", "eq50", "zone",
+                    "leg_start", "w_pivots", "leg_start_ts", "w_dir", "w_bos",
+                    "h3_badge", "h3_turn", "h3_pivots", "h3_st", "h3_ts"
+                )
+            }
+    return {
+        "date": g["today"](),
+        "saved_at": g["now"]().strftime("%H:%M:%S IST"),
+        "saved_ts": time.time(),
+        "S": {k: g["S"].get(k) for k in ("rows", "sectors", "at", "nifty")},
+        "STRUCT": {k: g["STRUCT"].get(k) for k in ("rows", "at", "msg")},
+        "REGIME": {k: g["REGIME"].get(k) for k in ("regime", "squeezes", "sq_hr", "at", "msg")},
+        "REV": {k: g["REV"].get(k) for k in ("bull", "bear", "bull_hr", "bear_hr", "mode", "at", "msg", "monthly_status")},
+        "H1_SNIPER": {k: g["H1_SNIPER"].get(k) for k in ("bull", "bear", "bull_hr", "bear_hr", "mode", "at", "msg", "scanned_syms")},
+        "AI_PULSE": {k: g["AI_PULSE"].get(k) for k in ("text", "bias", "at", "ts", "source", "msg")},
+        "WEEKLY_MAP": wm_lean,
+        "preload_done": g["PRELOAD_DONE"].get("date", ""),
+        "ap_meta": {
+            "prep930_date": AP_STATE["prep930_date"],
+            "scan930_date": AP_STATE["scan930_date"],
+            "h1_slots": sorted(AP_STATE["h1_slots"]),
+        },
+    }
+
+
+def _save_state_cache(g, force=False, force_cloud=False):
     now_ts = time.time()
-    if not force and (now_ts - AP_STATE["last_save_ts"] < 45):
+    if not force and not force_cloud and (now_ts - AP_STATE["last_save_ts"] < 45):
         return
     try:
-        wm_lean = {}
-        for sym, info in list((g.get("WEEKLY_MAP") or {}).items()):
-            if isinstance(info, dict):
-                wm_lean[sym] = {
-                    k: info.get(k) for k in (
-                        "sym", "sector", "ltp", "trend", "wave", "eq50", "zone",
-                        "leg_start", "w_pivots", "leg_start_ts", "w_dir", "w_bos",
-                        "h3_badge", "h3_turn", "h3_pivots", "h3_st", "h3_ts"
-                    )
-                }
-        payload = {
-            "date": g["today"](),
-            "saved_at": g["now"]().strftime("%H:%M:%S IST"),
-            "S": {k: g["S"].get(k) for k in ("rows", "sectors", "at", "nifty")},
-            "STRUCT": {k: g["STRUCT"].get(k) for k in ("rows", "at", "msg")},
-            "REGIME": {k: g["REGIME"].get(k) for k in ("regime", "squeezes", "sq_hr", "at", "msg")},
-            "REV": {k: g["REV"].get(k) for k in ("bull", "bear", "bull_hr", "bear_hr", "mode", "at", "msg", "monthly_status")},
-            "H1_SNIPER": {k: g["H1_SNIPER"].get(k) for k in ("bull", "bear", "bull_hr", "bear_hr", "mode", "at", "msg", "scanned_syms")},
-            "AI_PULSE": {k: g["AI_PULSE"].get(k) for k in ("text", "bias", "at", "ts", "source", "msg")},
-            "WEEKLY_MAP": wm_lean,
-            "preload_done": g["PRELOAD_DONE"].get("date", ""),
-        }
-        has_data = bool(payload["STRUCT"]["rows"] or payload["S"]["rows"] or payload["REV"]["bull"])
+        payload = _build_state_payload(g)
+        has_data = bool(
+            payload["STRUCT"]["rows"]
+            or payload["S"]["rows"]
+            or payload["REV"]["bull"]
+            or payload["H1_SNIPER"]["bull"]
+            or payload["AI_PULSE"]["text"]
+        )
         if has_data:
             g["atomic_json_write"](STATE_CACHE_FILE, payload)
             AP_STATE["last_save_ts"] = now_ts
+            if force_cloud or (now_ts - AP_STATE["last_cloud_ts"] >= 120):
+                threading.Thread(
+                    target=_push_cloud_sync,
+                    args=(g, payload, force_cloud),
+                    daemon=True,
+                ).start()
+        elif force_cloud:
+            threading.Thread(
+                target=_push_cloud_sync,
+                args=(g, None, True),
+                daemon=True,
+            ).start()
     except Exception:
         pass
+
+
+def _apply_state_data(g, data, source_label):
+    if not isinstance(data, dict):
+        return False
+    for k in ("rows", "sectors", "at", "nifty"):
+        if (data.get("S") or {}).get(k):
+            g["S"][k] = data["S"][k]
+    for target_name, keys in (
+        ("STRUCT", ("rows", "at", "msg")),
+        ("REGIME", ("regime", "squeezes", "sq_hr", "at", "msg")),
+        ("REV", ("bull", "bear", "bull_hr", "bear_hr", "mode", "at", "msg", "monthly_status")),
+        ("H1_SNIPER", ("bull", "bear", "bull_hr", "bear_hr", "mode", "at", "msg", "scanned_syms")),
+        ("AI_PULSE", ("text", "bias", "at", "ts", "source", "msg")),
+    ):
+        src = data.get(target_name) or {}
+        for k in keys:
+            if src.get(k):
+                g[target_name][k] = src[k]
+    if isinstance(data.get("WEEKLY_MAP"), dict):
+        g["WEEKLY_MAP"].update(data["WEEKLY_MAP"])
+    td = g["today"]()
+    if data.get("date") == td and data.get("preload_done") == td:
+        if len(g["STRUCT"].get("rows") or []) >= 50:
+            g["PRELOAD_DONE"]["date"] = td
+    meta = data.get("ap_meta") or {}
+    if meta.get("prep930_date") == td:
+        AP_STATE["prep930_date"] = td
+    if meta.get("scan930_date") == td:
+        AP_STATE["scan930_date"] = td
+    for slot in (meta.get("h1_slots") or []):
+        if isinstance(slot, str) and slot.startswith(td):
+            AP_STATE["h1_slots"].add(slot)
+    AP_STATE["restore_src"] = f"{source_label} ({data.get('date', '')} {data.get('saved_at', '')})".strip()
+    _log(g, f"Restored tabs from {AP_STATE['restore_src']}")
+    return True
 
 
 def _load_state_cache(g):
-    if not os.path.exists(STATE_CACHE_FILE):
-        return
-    try:
-        with open(STATE_CACHE_FILE, "r", encoding="utf-8") as f:
-            data = json.load(f)
-        if not isinstance(data, dict):
-            return
-        for k in ("rows", "sectors", "at", "nifty"):
-            if (data.get("S") or {}).get(k):
-                g["S"][k] = data["S"][k]
-        for target_name, keys in (
-            ("STRUCT", ("rows", "at", "msg")),
-            ("REGIME", ("regime", "squeezes", "sq_hr", "at", "msg")),
-            ("REV", ("bull", "bear", "bull_hr", "bear_hr", "mode", "at", "msg", "monthly_status")),
-            ("H1_SNIPER", ("bull", "bear", "bull_hr", "bear_hr", "mode", "at", "msg", "scanned_syms")),
-            ("AI_PULSE", ("text", "bias", "at", "ts", "source", "msg")),
-        ):
-            src = data.get(target_name) or {}
-            for k in keys:
-                if src.get(k):
-                    g[target_name][k] = src[k]
-        if isinstance(data.get("WEEKLY_MAP"), dict):
-            g["WEEKLY_MAP"].update(data["WEEKLY_MAP"])
-        if data.get("date") == g["today"]() and data.get("preload_done") == g["today"]():
-            if len(g["STRUCT"].get("rows") or []) >= 50:
-                g["PRELOAD_DONE"]["date"] = g["today"]()
-        _log(g, f"Restored cached tabs from disk ({data.get('date')} {data.get('saved_at', '')})")
-    except Exception:
-        pass
+    disk_data = None
+    if os.path.exists(STATE_CACHE_FILE):
+        try:
+            with open(STATE_CACHE_FILE, "r", encoding="utf-8") as f:
+                disk_data = json.load(f)
+        except Exception:
+            disk_data = None
+
+    cloud_data = None
+    url, tok = _upstash_cfg()
+    if url and tok:
+        ok, res = _upstash_cmd(["GET", CLOUD_STATE_KEY], timeout=8)
+        if ok:
+            AP_STATE["cloud_ok"] = True
+            if res:
+                try:
+                    cloud_data = _unpack_json(res)
+                    AP_STATE["cloud_msg"] = "Connected (Cloud cache loaded)"
+                except Exception as e:
+                    AP_STATE["cloud_msg"] = f"Decode note: {str(e)[:80]}"
+            else:
+                AP_STATE["cloud_msg"] = "Connected (Empty cloud — ready for 1st sync)"
+        else:
+            AP_STATE["cloud_ok"] = False
+            AP_STATE["cloud_msg"] = f"Connect error: {res}"
+            _log(g, f"Upstash boot check failed: {res}")
+
+        # Restore auxiliary local JSON files (OI history / 9:30 radar) if missing on disk
+        ok_f, res_f = _upstash_cmd(["GET", CLOUD_FILES_KEY], timeout=8)
+        if ok_f and res_f:
+            try:
+                files_bundle = _unpack_json(res_f) or {}
+                restored_cnt = 0
+                for fname, txt in files_bundle.items():
+                    if "/" in fname or "\\" in fname or fname in SKIP_JSON_FILES or not fname.endswith(".json"):
+                        continue
+                    if (not os.path.exists(fname)) or os.path.getsize(fname) <= 10:
+                        with open(fname, "w", encoding="utf-8") as f:
+                            f.write(txt)
+                        restored_cnt += 1
+                if restored_cnt:
+                    _log(g, f"Restored {restored_cnt} local JSON file(s) from Upstash Cloud")
+            except Exception:
+                pass
+
+        # Restore today's FYERS token if disk config wiped on Render restart
+        ok_t, res_t = _upstash_cmd(["GET", CLOUD_TOKEN_KEY], timeout=6)
+        if ok_t and res_t:
+            try:
+                tinfo = _unpack_json(res_t) or {}
+                td = g["today"]()
+                if tinfo.get("token_date") == td and tinfo.get("access_token"):
+                    cfg = g["load_config"]()
+                    if cfg.get("token_date") != td or not cfg.get("access_token"):
+                        c = _get_creds(g)
+                        if c.get("app_id"):
+                            cfg["app_id"] = c["app_id"]
+                        if c.get("secret_id"):
+                            cfg["secret_id"] = c["secret_id"]
+                        cfg["access_token"] = tinfo["access_token"]
+                        cfg["token_date"] = td
+                        cfg["token_hm"] = tinfo.get("token_hm", "08:20")
+                        g["save_config"](cfg)
+                        _log(g, f"Restored today's FYERS token from Upstash Cloud ({cfg['token_hm']})")
+            except Exception:
+                pass
+    else:
+        AP_STATE["cloud_ok"] = False
+        AP_STATE["cloud_msg"] = "Disabled (add UPSTASH_REDIS_REST_URL & TOKEN on Render)"
+
+    # Pick whichever snapshot is newer (Cloud vs Local Disk)
+    chosen = None
+    src = ""
+    d_ts = float((disk_data or {}).get("saved_ts") or 0)
+    c_ts = float((cloud_data or {}).get("saved_ts") or 0)
+    if cloud_data and (not disk_data or c_ts >= d_ts):
+        chosen, src = cloud_data, "Upstash Cloud"
+        try:
+            g["atomic_json_write"](STATE_CACHE_FILE, cloud_data)
+        except Exception:
+            pass
+    elif disk_data:
+        chosen, src = disk_data, "Local Disk"
+
+    if chosen:
+        _apply_state_data(g, chosen, src)
 
 
 def _get_creds(g):
@@ -289,6 +577,7 @@ def fyers_totp_login(g, trigger="auto"):
             AP_STATE["last_login_msg"] = msg
             AP_STATE["last_login_at"] = g["now"]().strftime("%H:%M:%S IST")
             _log(g, msg)
+            _save_state_cache(g, force=True, force_cloud=True)
             return True, msg
 
         except Exception as e:
@@ -400,15 +689,19 @@ def _run_scheduled_step(flask_app, g, from_cron=False):
     if not under_cap:
         return
 
+    recorded_now = False
+
     # 2) Direct 3-Min Trending OI & Sector Recorder on Cron Ping (works even with phone/PC off!)
     if from_cron and "09:15" <= hm <= "15:35" and ts_now >= g["FREEZE_BG_UNTIL"][0]:
         if ts_now - g["LAST_RUN"]["desk"] >= 165:
             g["LAST_RUN"]["desk"] = ts_now
             g["record_all_indices"]()
+            recorded_now = True
             _log(g, "3m Cron: Recorded NIFTY & BANKNIFTY Trending OI")
         if ts_now - g["LAST_RUN"]["sector"] >= 350 or not g["S"]["rows"]:
             g["LAST_RUN"]["sector"] = ts_now
             g["scan_sectors"]()
+            recorded_now = True
         if not g["AI_PULSE"]["running"] and (not g["AI_PULSE"]["text"] or ts_now - g["LAST_RUN"]["pulse"] >= 295):
             g["LAST_RUN"]["pulse"] = ts_now
             g["AI_PULSE"]["running"] = True
@@ -468,7 +761,7 @@ def _run_scheduled_step(flask_app, g, from_cron=False):
         _log(g, f"Auto 1H Sniper triggered ({hh}:16 IST)")
         threading.Thread(target=g["_run_serialized"], args=(g["h1_sniper_job"], False), daemon=True).start()
 
-    _save_state_cache(g)
+    _save_state_cache(g, force=recorded_now, force_cloud=recorded_now)
 
 
 def _cron_tick_bg(flask_app, g):
@@ -485,7 +778,7 @@ def _cron_tick_bg(flask_app, g):
 
 
 def _scheduler_loop(flask_app, g):
-    _log(g, "QuantFlow v10.0 Auto-Pilot started (Lean RAM + Disk Cache + 3m Cron Ready)")
+    _log(g, "QuantFlow v10.1 Auto-Pilot started (Lean RAM + Upstash Cloud Cache + 3m Cron)")
     while True:
         try:
             _run_scheduled_step(flask_app, g, from_cron=False)
@@ -498,7 +791,7 @@ AP_HTML = """<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>QuantFlow v10.0 Auto-Pilot</title>
+<title>QuantFlow v10.1 Auto-Pilot</title>
 <style>
   *{box-sizing:border-box;font-family:system-ui,-apple-system,sans-serif}
   body{margin:0;background:#f4f6f9;color:#0f172a;padding:14px}
@@ -520,24 +813,32 @@ AP_HTML = """<!DOCTYPE html>
   <div class="card">
     <div class="row">
       <div>
-        <h2 style="margin:0;font-size:18px">QuantFlow v10.0 IST Auto-Pilot</h2>
+        <h2 style="margin:0;font-size:18px">QuantFlow v10.1 IST Auto-Pilot</h2>
         <div id="sub" style="font-size:12px;color:#64748b;margin-top:3px">Loading...</div>
       </div>
-      <div style="display:flex;gap:8px">
+      <div style="display:flex;gap:8px;flex-wrap:wrap">
         <button id="testBtn" class="btn" onclick="testLogin()">⚡ Test FYERS Auto-Login</button>
+        <button id="cloudBtn" class="btn" style="background:#0d9488" onclick="testCloud()">☁️ Test & Sync Cloud</button>
         <a class="btn" style="background:#334155" href="/">Home</a>
       </div>
     </div>
     <div id="msg" style="margin-top:10px;font-size:13px;font-weight:700;color:#0284c7"></div>
   </div>
   <div class="card">
+    <div class="row" style="margin-bottom:6px">
+      <h3 style="margin:0;font-size:14px">Upstash Redis Persistent Cloud Cache</h3>
+      <span id="cloudBadge" class="tag mid">Checking...</span>
+    </div>
+    <div id="cloudMeta" style="font-size:12px;color:#475569;line-height:1.6">Loading...</div>
+  </div>
+  <div class="card">
     <h3 style="margin:0 0 8px;font-size:14px">Daily Auto-Pilot Checklist (IST)</h3>
     <table id="tbl"></table>
   </div>
   <div class="card">
-    <h3 style="margin:0 0 6px;font-size:14px">3-Min Zero-Sleep Keep-Alive URL (cron-job.org)</h3>
+    <h3 style="margin:0 0 6px;font-size:14px">Keep-Alive URL (cron-job.org — * 1-23 * * *)</h3>
     <div style="font-size:12px;color:#475569;margin-bottom:6px">
-      Set Mon–Fri <b>08:15 – 15:45 IST</b> every <b>3 min</b> on <a href="https://cron-job.org" target="_blank">cron-job.org</a>:
+      Set Mon–Sun <b>01:00 – 23:59 IST</b> (~721 hrs/mo safe under 750h limit) on <a href="https://cron-job.org" target="_blank">cron-job.org</a>:
     </div>
     <code id="cronUrl"></code>
     <div id="cronMeta" style="font-size:12px;color:#15803d;font-weight:700;margin-top:6px"></div>
@@ -555,7 +856,13 @@ async function loadStatus(){
     const r = await fetch('/api/auto_pilot/status');
     const d = await r.json();
     document.getElementById('sub').innerText = `Now: ${d.now_ist} | FYERS: ${d.connected ? 'CONNECTED' : 'NOT CONNECTED'} | pyotp: ${d.pyotp_ok ? 'OK' : 'MISSING'}`;
-    document.getElementById('cronMeta').innerText = `Last 3m Cron Ping: ${d.last_cron_at || 'Not pinged yet'}`;
+    document.getElementById('cronMeta').innerText = `Last Cron Ping: ${d.last_cron_at || 'Not pinged yet'}`;
+    const cb = document.getElementById('cloudBadge');
+    cb.className = 'tag ' + (d.cloud_ok === true ? 'ok' : (d.cloud_ok === false ? 'off' : 'mid'));
+    cb.innerText = d.cloud_ok === true ? 'UPSTASH LIVE' : (d.cloud_ok === false ? 'DISCONNECTED' : 'CHECKING');
+    document.getElementById('cloudMeta').innerHTML =
+      `<b>Status:</b> ${d.cloud_msg || '-'}<br>` +
+      `<b>Last Sync:</b> ${d.cloud_last_sync || '-'} (${d.cloud_kb || 0} KB compressed) &nbsp;|&nbsp; <b>Boot Restore:</b> ${d.restore_src || '-'}`;
     if(!BUSY){
       const mEl = document.getElementById('msg');
       mEl.innerText = d.last_login_msg || '';
@@ -598,6 +905,29 @@ async function testLogin(){
     loadStatus();
   }
 }
+async function testCloud(){
+  const btn = document.getElementById('cloudBtn');
+  const mEl = document.getElementById('msg');
+  BUSY = true;
+  btn.disabled = true;
+  btn.innerText = '⏳ Syncing...';
+  mEl.style.color = '#0d9488';
+  mEl.innerText = 'Testing Upstash Redis & syncing cache...';
+  try{
+    const r = await fetch('/api/auto_pilot/cloud_sync', {method:'POST'});
+    const d = await r.json();
+    mEl.style.color = d.ok ? '#15803d' : '#dc2626';
+    mEl.innerText = (d.ok ? '☁️✅ ' : '☁️❌ ') + (d.msg || 'Unknown response');
+  }catch(e){
+    mEl.style.color = '#dc2626';
+    mEl.innerText = '☁️❌ Error: ' + e;
+  }finally{
+    BUSY = false;
+    btn.disabled = false;
+    btn.innerText = '☁️ Test & Sync Cloud';
+    loadStatus();
+  }
+}
 loadStatus();
 setInterval(loadStatus, 10000);
 </script>
@@ -633,8 +963,10 @@ def init(flask_app, g):
         try:
             if request.path == "/" and resp.content_type and "text/html" in resp.content_type:
                 body = resp.get_data(as_text=True)
-                body = body.replace("Quant<span>Flow</span> v9.9", "Quant<span>Flow</span> v10.0")
-                body = body.replace("<title>QuantFlow v9.9</title>", "<title>QuantFlow v10.0</title>")
+                body = body.replace("Quant<span>Flow</span> v9.9", "Quant<span>Flow</span> v10.1")
+                body = body.replace("Quant<span>Flow</span> v10.0", "Quant<span>Flow</span> v10.1")
+                body = body.replace("<title>QuantFlow v9.9</title>", "<title>QuantFlow v10.1</title>")
+                body = body.replace("<title>QuantFlow v10.0</title>", "<title>QuantFlow v10.1</title>")
                 if 'rel="manifest"' not in body and "</head>" in body:
                     body = body.replace(
                         "</head>",
@@ -663,12 +995,15 @@ def init(flask_app, g):
         if not g["is_admin"]():
             return jsonify(error="Admin only"), 403
         c = _get_creds(g)
+        u_url, u_tok = _upstash_cfg()
+        env_map = {k: bool(v) for k, v in c.items()}
+        env_map["upstash_redis"] = bool(u_url and u_tok)
         return jsonify(
             now_ist=g["now"]().strftime("%d %b %Y %H:%M:%S IST"),
             today=g["today"](),
             connected=g["connected"](),
             pyotp_ok=(pyotp is not None),
-            env_present={k: bool(v) for k, v in c.items()},
+            env_present=env_map,
             preload_done=g["PRELOAD_DONE"].get("date", ""),
             prep930_date=AP_STATE["prep930_date"],
             scan930_date=AP_STATE["scan930_date"],
@@ -677,6 +1012,11 @@ def init(flask_app, g):
             last_login_msg=AP_STATE["last_login_msg"],
             last_login_at=AP_STATE["last_login_at"],
             last_cron_at=AP_STATE["last_cron_at"],
+            cloud_ok=AP_STATE["cloud_ok"],
+            cloud_msg=AP_STATE["cloud_msg"],
+            cloud_last_sync=AP_STATE["cloud_last_sync"],
+            cloud_kb=AP_STATE["cloud_kb"],
+            restore_src=AP_STATE["restore_src"],
             logs=list(AP_LOG),
         )
 
@@ -685,6 +1025,21 @@ def init(flask_app, g):
         if not g["is_admin"]():
             return jsonify(error="Admin only"), 403
         ok, msg = fyers_totp_login(g, trigger="manual")
+        return jsonify(ok=ok, msg=msg)
+
+    @flask_app.route("/api/auto_pilot/cloud_sync", methods=["POST"])
+    def ap_cloud_sync():
+        if not g["is_admin"]():
+            return jsonify(error="Admin only"), 403
+        payload = _build_state_payload(g)
+        has_data = bool(
+            payload["STRUCT"]["rows"]
+            or payload["S"]["rows"]
+            or payload["REV"]["bull"]
+            or payload["H1_SNIPER"]["bull"]
+            or payload["AI_PULSE"]["text"]
+        )
+        ok, msg = _push_cloud_sync(g, payload if has_data else None, force=True)
         return jsonify(ok=ok, msg=msg)
 
     with AP_LOCK:
